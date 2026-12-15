@@ -74,7 +74,7 @@ test('collection CLI dispatches managed collections and management-center list',
 
   const checked = run(home, ['collection', 'check', 'better-skills', '--source', source, '--revision', revision, '--json']);
   assert.equal(checked.status, 0, checked.stderr);
-  assert.equal(checked.response.source.members.length, 13);
+  assert.equal(checked.response.source.members.length, 14);
 
   const planned = run(home, ['collection', 'plan', 'better-skills', '--source', source, '--revision', revision, '--output', planPath, '--json']);
   assert.equal(planned.status, 0, planned.stderr);

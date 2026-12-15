@@ -54,7 +54,7 @@ function applyProjectionFreeSuccessor(fixture, source) {
 test('declarative source inspection supports folded YAML and pinned member sets', (t) => {
   const root = makeManagedRoot();
   t.after(() => removeManagedRoot(root));
-  for (const [collectionId, count] of [['loopos', 10], ['langcraft', 6], ['better-skills', 13]]) {
+  for (const [collectionId, count] of [['loopos', 10], ['langcraft', 6], ['better-skills', 14]]) {
     const source = makeManagedSource(join(root, collectionId), collectionId);
     const observed = inspectManagedSource({ collectionId, sourceRoot: source, revision: managedRevision(source) });
     assert.equal(observed.members.length, count);
@@ -383,13 +383,13 @@ test('source and deployed identity apply the same bounded Finder metadata policy
 
 test('plan moves only qualified active members and preserves ambiguous historical names', (t) => {
   const { plan } = planned(t);
-  assert.equal(plan.source.members.length, 13);
-  assert.equal(plan.legacy.length, 12);
-  assert.equal(plan.projections.length, 24);
+  assert.equal(plan.source.members.length, 14);
+  assert.equal(plan.legacy.length, 13);
+  assert.equal(plan.projections.length, 26);
   assert.equal(plan.preserved_collisions.length, 14);
   assert.equal(plan.agent_roots.length, 2);
   assert.deepEqual(plan.receipt.history, {
-    entry_count: 19,
+    entry_count: 20,
     first_installed_at: '2026-03-01T00:00:00.000Z',
     last_updated_at: '2026-07-13T00:00:00.000Z',
   });
@@ -422,11 +422,11 @@ test('apply publishes a real collection, shared resources, catalog anchor, and b
   }
   const status = statusManagedCollection({ collectionId: 'better-skills', home: fixture.home });
   assert.equal(status.status, 'FILESYSTEM_READY', status.issues.join(', '));
-  assert.equal(status.member_count, 13);
+  assert.equal(status.member_count, 14);
   const catalog = JSON.parse(readFileSync(join(fixture.home, 'Library/Application Support/skills-refiner/catalog.json'), 'utf8'));
   assert.equal(catalog.collections['better-skills'].operation_id, applied.operation_id);
   assert.equal(catalog.collections['better-skills'].source.resolved_revision, plan.source.revision);
-  assert.equal(catalog.collections['better-skills'].lifecycle.receipt_history.entry_count, 19);
+  assert.equal(catalog.collections['better-skills'].lifecycle.receipt_history.entry_count, 20);
   assert.equal(status.source.repository_id, 'yknothing/better-skills');
   assert.deepEqual(status.source.upstream_release, {
     status: 'declared', value: '0.2.0-dev', source_path: 'skills.json',
@@ -752,15 +752,23 @@ test('historical V2 profile remains interpretable and V2 to V4 undo restores the
   assert.equal(undoManagedOperation({ home: fixture.home, operationId: first.operation_id, confirmation: first.operation_id }).status, 'RESTORED');
 });
 
-test('current 12-member Better plan remains interpretable by the 13-member controller', (t) => {
-  const { plan: candidatePlan } = planned(t);
-  const predecessorPlan = structuredClone(candidatePlan);
-  predecessorPlan.source.members = predecessorPlan.source.members.filter(({ name }) => name !== 'bs-uml-master');
-  predecessorPlan.plan_hash = computeManagedPlanHash(predecessorPlan);
-  assert.doesNotThrow(() => validateManagedPlan(predecessorPlan));
-  assert.equal(predecessorPlan.source.members.length, 12);
-  assert.equal(candidatePlan.source.members.length, 13);
-  assert.equal(candidatePlan.source.members.some(({ name }) => name === 'bs-uml-master'), true);
+test('Better plans retain exact 12- and 13-member profiles when adding bs-goal-loop', (t) => {
+  const { plan } = planned(t);
+  assert.equal(plan.source.members.length, 14);
+  assert.deepEqual(plan.source.members.slice(-2).map(({ name }) => name), ['bs-uml-master', 'bs-goal-loop']);
+  for (const count of [12, 13]) {
+    const predecessorPlan = structuredClone(plan);
+    predecessorPlan.source.members.length = count;
+    const names = new Set(predecessorPlan.source.members.map(({ name }) => name));
+    predecessorPlan.legacy = predecessorPlan.legacy.filter(({ name }) => names.has(name));
+    predecessorPlan.projections = predecessorPlan.projections.filter(({ name }) => names.has(name));
+    predecessorPlan.plan_hash = computeManagedPlanHash(predecessorPlan);
+    assert.doesNotThrow(() => validateManagedPlan(predecessorPlan));
+  }
+  const invalid = structuredClone(plan);
+  invalid.source.members.splice(-2, 1);
+  invalid.plan_hash = computeManagedPlanHash(invalid);
+  assert.throws(() => validateManagedPlan(invalid), /compatible packaging profile/u);
 });
 
 test('upgrade transaction explicitly adopts allowlisted installer metadata and undo restores it', (t) => {

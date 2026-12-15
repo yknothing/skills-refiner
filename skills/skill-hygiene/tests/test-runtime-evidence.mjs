@@ -52,7 +52,7 @@ const MEMBERS = {
     'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
     'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
     'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
-    'bs-uml-master',
+    'bs-uml-master', 'bs-goal-loop',
   ],
   loopos: [
     'loopos', 'loopos-accept', 'loopos-benchmark', 'loopos-compile', 'loopos-doctor',
@@ -444,7 +444,7 @@ test('policy derives host-specific expected catalogs from exact INDEX member set
   try {
     const codex = collectRuntimeBinding({ home, adapter: 'codex' });
     assert.deepEqual(codex.expected_names, EXPECTED_CODEX);
-    assert.equal(codex.expected_names.length, 16);
+    assert.equal(codex.expected_names.length, 17);
     assert.equal(codex.expected_names.includes('bs-uml-master'), true);
     assert.match(codex.deployment.collection_control_digest, /^sha256:[0-9a-f]{64}$/u);
     assert.match(codex.collections[0].plan_hash, /^sha256:[0-9a-f]{64}$/u);

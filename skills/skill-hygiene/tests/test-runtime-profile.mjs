@@ -25,7 +25,7 @@ const MEMBERS = {
     'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
     'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
     'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
-    'bs-uml-master',
+    'bs-uml-master', 'bs-goal-loop',
   ],
   loopos: [
     'loopos', 'loopos-accept', 'loopos-benchmark', 'loopos-compile', 'loopos-doctor',
@@ -376,6 +376,7 @@ test('apply is confirmation-bound, preserves user config bytes, and undo restore
     assert.match(configured, /pc-intake\/SKILL\.md/u);
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-prdefine')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-prdefine'));
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-uml-master')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-uml-master'));
+    assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-goal-loop')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-goal-loop'));
     assert.equal(statusRuntimeProfile({ home: value.home }).status, 'DEPLOYMENT_READY');
     assert.deepEqual(readFileSync(join(value.home, '.cursor', 'skills', 'keep', 'SKILL.md')), value.cursorSentinel);
     const undone = undoRuntimeProfile({ home: value.home, operationId: applied.operation_id, confirmation: applied.operation_id });
@@ -383,6 +384,7 @@ test('apply is confirmation-bound, preserves user config bytes, and undo restore
     assert.equal(readFileSync(join(value.home, '.codex', 'config.toml'), 'utf8'), value.config);
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-prdefine')));
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-uml-master')));
+    assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-goal-loop')));
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'loopos')), join(value.home, '.agents', 'skills', 'loopos', 'loopos'));
   } finally { cleanup(value); }
 });

@@ -325,7 +325,8 @@ an explicit schema migration rather than silently changing active identity.
 
 Physical collections organize source-owned Skills, but nesting alone does not
 reduce an Agent's catalog or context cost. The default runtime profile exposes
-the 13 approved Better Skills members plus the `pc-prodcraft`, `loopos`, and
+the Better Skills members in the bound index (14 in the current source profile,
+13 in the preceding profile) plus the `pc-prodcraft`, `loopos`, and
 `langcraft` gateways to Codex and Claude. Cursor remains observe-only until a
 native catalog/profile probe is available. The profile never rewrites a
 same-name user-owned entry.
