@@ -21,6 +21,15 @@ Codex and Claude. Cursor remains observe-only until a trustworthy native
 catalog/profile mechanism is available. Never infer runtime qualification from
 filesystem layout or source code inspection.
 
+For a host that has already retired LoopOS, copy the default policy to a
+private file, remove only `collections.loopos`, and set the top-level
+`"retired_collections": ["loopos"]`. Supply the same `--policy FILE` for
+profile plan/status and runtime probe/record/status. Keep the historical
+collection ledger for recovery. Missing files alone never opt into retirement.
+Remove stale projections through their owner first. Shared and adapter roots
+are checked for old entries and direct aliases. A fresh observation is required
+after changing policy. Other hosts retain the four-collection default.
+
 Use owner-private temporary files, inspect the exact profile plan, and confirm
 only the returned `plan_hash`:
 

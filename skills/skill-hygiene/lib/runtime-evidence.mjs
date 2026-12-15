@@ -9,6 +9,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { computeTreeDigest } from './collection-tree.mjs';
+import { collectionSpec } from './collection-specs.mjs';
 import {
   validateCollectionIndex, validateCollectionPlan, validateOperationRecord,
 } from './collection-contract.mjs';
@@ -30,6 +31,8 @@ const LEGACY_RUNTIME_EVIDENCE_SCHEMA = 'skills-refiner.runtime-evidence.v1';
 
 export const RUNTIME_ADAPTERS = Object.freeze(['codex', 'claude', 'cursor']);
 export const COLLECTION_IDS = Object.freeze(['prodcraft', 'better-skills', 'loopos', 'langcraft']);
+const WITHOUT_LOOPOS = Object.freeze(COLLECTION_IDS.filter((id) => id !== 'loopos'));
+const LOOPOS_NAMES = new Set(collectionSpec('loopos').members.map(({ name }) => name));
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_RUNTIME_POLICY = join(MODULE_DIR, '..', 'references', 'runtime-policy.json');
@@ -458,23 +461,35 @@ function deployedResourceDigest(path) {
   fail('collection_resource_drift', `unsupported resource: ${path}`);
 }
 
+function retiresLoopos(value) {
+  return Array.isArray(value) && value.length === 1 && value[0] === 'loopos';
+}
+
 export function loadRuntimePolicy(policyPath = DEFAULT_RUNTIME_POLICY) {
   assertRealFile(policyPath, 'invalid_runtime_policy');
-  const policy = readJson(policyPath, 'invalid_runtime_policy');
-  const rootKeys = Object.keys(policy ?? {}).sort();
-  const expectedRootKeys = ['claims', 'collections', 'evidence_max_age_hours', 'profile_id', 'schema_version', 'unmanaged_skills'].sort();
+  // Bind the digest to the exact bytes that selected the collections.
+  let bytes;
+  let policy;
+  try {
+    bytes = readFileSync(policyPath);
+    policy = JSON.parse(bytes);
+  } catch (error) { fail('invalid_runtime_policy', `${policyPath}: ${error.message}`); }
+  const retired = retiresLoopos(policy?.retired_collections);
+  const collectionIds = retired ? WITHOUT_LOOPOS : COLLECTION_IDS;
+  const expectedRootKeys = ['claims', 'collections', 'evidence_max_age_hours', 'profile_id', 'schema_version', 'unmanaged_skills'];
+  if (retired) expectedRootKeys.push('retired_collections');
   if (policy?.schema_version !== RUNTIME_SCHEMAS.policy || policy.profile_id !== 'default'
       || policy.unmanaged_skills !== 'preserve' || !policy.collections || typeof policy.collections !== 'object'
-      || canonicalJson(rootKeys) !== canonicalJson(expectedRootKeys)
+      || !exactObjectKeys(policy, expectedRootKeys)
       || !Number.isInteger(policy.evidence_max_age_hours) || policy.evidence_max_age_hours < 1
       || policy.evidence_max_age_hours > 720
       || policy.claims?.filesystem_nesting_saves_context !== 'vetoed'
       || policy.claims?.cross_repository_same_name_default_disposition !== 'preserve'
       || canonicalJson(policy.claims?.runtime_qualified_requires) !== canonicalJson(['catalog', 'body_access', 'route_if_gateway'])
-      || canonicalJson(Object.keys(policy.collections).sort()) !== canonicalJson([...COLLECTION_IDS].sort())) {
+      || !exactObjectKeys(policy.collections, collectionIds)) {
     fail('invalid_runtime_policy', 'runtime policy header is invalid');
   }
-  for (const collectionId of COLLECTION_IDS) {
+  for (const collectionId of collectionIds) {
     const collection = policy.collections[collectionId];
     if (!collection || canonicalJson(Object.keys(collection).sort()) !== canonicalJson([...RUNTIME_ADAPTERS].sort())) {
       fail('invalid_runtime_policy', `invalid collection policy: ${collectionId}`);
@@ -498,7 +513,7 @@ export function loadRuntimePolicy(policyPath = DEFAULT_RUNTIME_POLICY) {
       }
     }
   }
-  return { policy, path: resolve(policyPath), digest: sha256(readFileSync(policyPath)) };
+  return { policy, path: resolve(policyPath), digest: sha256(bytes) };
 }
 
 function readCollectionBinding(home, collectionId, loadedCatalog) {
@@ -639,19 +654,47 @@ function adapterRoots(home, adapter) {
   return [join(home, '.cursor', 'skills'), join(home, '.cursor', 'skills-cursor')];
 }
 
+function assertLooposRetired(home, discoveryRoots) {
+  const roots = new Set([join(home, '.agents', 'skills'), ...discoveryRoots]);
+  for (const root of roots) {
+    // Do not rely on existsSync: a dangling projection still owns its name.
+    const stat = lstatSync(root, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isDirectory() || realpathSync(root) !== root) {
+      fail('collection_root_drift', `cannot verify retired collection in unsafe discovery root: ${root}`);
+    }
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      const target = entry.isSymbolicLink() ? resolve(root, readlinkSync(path)) : null;
+      if (LOOPOS_NAMES.has(entry.name.toLowerCase())
+          || (target && [...roots].some((base) => {
+            const retired = join(base, 'loopos');
+            return target === retired || target.startsWith(`${retired}/`);
+          }))) {
+        fail('collection_root_drift', `retired loopos projection still present: ${path}`);
+      }
+    }
+  }
+}
+
 export function collectRuntimeBinding({ home, adapter, policyPath = DEFAULT_RUNTIME_POLICY }) {
   if (!RUNTIME_ADAPTERS.includes(adapter)) fail('invalid_adapter', `unsupported adapter: ${adapter}`, 'invalid');
   const normalizedHome = realpathSync(resolve(home));
   const loaded = loadRuntimePolicy(policyPath);
+  const discoveryRoots = adapterRoots(normalizedHome, adapter);
+  const retired = loaded.policy.retired_collections;
+  if (retired) assertLooposRetired(normalizedHome, discoveryRoots);
   const prodcraft = readCollectionBinding(normalizedHome, 'prodcraft', null);
   const loadedCatalog = readManagedCatalogs(normalizedHome);
-  const collections = [prodcraft, ...COLLECTION_IDS.filter((collectionId) => collectionId !== 'prodcraft').map((collectionId) => (
+  const collectionIds = retired ? WITHOUT_LOOPOS : COLLECTION_IDS;
+  const collections = [prodcraft, ...collectionIds.filter((collectionId) => collectionId !== 'prodcraft').map((collectionId) => (
     readCollectionBinding(normalizedHome, collectionId, loadedCatalog)
   ))];
-  const roots = adapterRoots(normalizedHome, adapter).map((root) => ({ root, entries: rootEntries(root) }));
+  const roots = discoveryRoots.map((root) => ({ root, entries: rootEntries(root) }));
   const expectedNames = [];
   const expectedEntities = [];
-  const managedUniverse = new Set();
+  // A retired member reported by a live adapter is unexpected, never unmanaged.
+  const managedUniverse = new Set(retired ? LOOPOS_NAMES : []);
   const managedEntities = [];
   for (const collection of collections) {
     const rule = loaded.policy.collections[collection.collection_id][adapter];
@@ -688,6 +731,7 @@ export function collectRuntimeBinding({ home, adapter, policyPath = DEFAULT_RUNT
     profile_id: loaded.policy.profile_id,
     policy_path: loaded.path,
     policy_digest: loaded.digest,
+    ...(retired ? { retired_collections: retired } : {}),
     discovery_roots: roots.map(({ root }) => root),
     root_inventory_digest: sha256(canonicalJson({ collections: inventoryCollections, roots })),
     collection_control_digest: collectionControlDigest,
@@ -786,9 +830,9 @@ function validObservedManagedEntity(value) {
     && ['matched', 'unmatched', 'name_only'].includes(value.match_status);
 }
 
-function validArtifactBinding(value) {
+function validArtifactBinding(value, collectionIds) {
   if (!exactObjectKeys(value, ['collections']) || !Array.isArray(value.collections)
-      || canonicalJson(value.collections.map(({ collection_id: id }) => id)) !== canonicalJson(COLLECTION_IDS)) {
+      || canonicalJson(value.collections.map((item) => item?.collection_id)) !== canonicalJson(collectionIds)) {
     return false;
   }
   return value.collections.every((collection) => exactObjectKeys(collection, [
@@ -801,8 +845,9 @@ function validArtifactBinding(value) {
       .every((key) => DIGEST.test(collection[key] ?? '')));
 }
 
-function validDeploymentBinding(value, adapter) {
+function validDeploymentBinding(value, adapter, retired) {
   return exactObjectKeys(value, [
+    ...(retired ? ['retired_collections'] : []),
     'profile_id', 'policy_path', 'policy_digest', 'discovery_roots', 'root_inventory_digest',
     'collection_control_digest', 'runtime_config_digest',
   ])
@@ -1195,6 +1240,7 @@ export function validateRuntimeEvidence(evidence) {
   const schema = evidence?.schema_version;
   const legacy = schema === LEGACY_RUNTIME_EVIDENCE_SCHEMA;
   const current = schema === RUNTIME_SCHEMAS.evidence;
+  const retired = current && retiresLoopos(evidence?.deployment_binding?.retired_collections);
   const rootKeys = [
     'schema_version', 'evidence_id', 'observed_at', 'probe', 'artifact_binding', 'deployment_binding',
     'observations', 'evidence', 'limitations', 'effective_predicates',
@@ -1205,8 +1251,8 @@ export function validateRuntimeEvidence(evidence) {
       || Buffer.byteLength(canonicalJson(evidence)) > MAX_EVIDENCE_BYTES
       || !validTimestamp(evidence.observed_at)
       || !validProbe(evidence.probe, schema)
-      || !validArtifactBinding(evidence.artifact_binding)
-      || !validDeploymentBinding(evidence.deployment_binding, adapter)
+      || !validArtifactBinding(evidence.artifact_binding, retired ? WITHOUT_LOOPOS : COLLECTION_IDS)
+      || !validDeploymentBinding(evidence.deployment_binding, adapter, retired)
       || !validObservationEnvelope(evidence.observations)
       || !validEvidenceMetadata(evidence.evidence, adapter, evidence.probe.command_contract)
       || !validLimitations(adapter, evidence.limitations, schema)
@@ -1218,6 +1264,11 @@ export function validateRuntimeEvidence(evidence) {
     fail('invalid_runtime_evidence', 'runtime evidence schema or digest is invalid', 'invalid');
   }
   validateCatalogSelfConsistency(catalog);
+  if (retired && (catalog.expected_names.some((name) => LOOPOS_NAMES.has(name))
+      || [...LOOPOS_NAMES].some((name) => !catalog.managed_universe.includes(name))
+      || catalog.observed_managed_entities.some((entity) => entity.collection_id === 'loopos'))) {
+    fail('invalid_runtime_evidence', 'catalog contradicts LoopOS retirement', 'invalid');
+  }
   return evidence;
 }
 

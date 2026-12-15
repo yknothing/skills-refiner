@@ -459,6 +459,87 @@ test('policy derives host-specific expected catalogs from exact INDEX member set
   }
 });
 
+function retirementPolicy(home) {
+  const policyPath = join(home, 'retired.json');
+  const policy = JSON.parse(readFileSync(DEFAULT_RUNTIME_POLICY, 'utf8'));
+  delete policy.collections.loopos;
+  policy.retired_collections = ['loopos'];
+  writeFileSync(policyPath, JSON.stringify(policy));
+  return { policyPath, policy };
+}
+
+test('LoopOS retirement requires explicit policy and absence from shared and adapter roots', () => {
+  const home = fixtureHome();
+  try {
+    const { policyPath, policy } = retirementPolicy(home);
+    const bind = (adapter) => collectRuntimeBinding({ home, adapter, policyPath });
+    const shared = join(home, '.agents', 'skills', 'loopos');
+    assert.throws(() => bind('claude'), { code: 'collection_root_drift' });
+    rmSync(shared, { recursive: true });
+    assert.throws(() => collectRuntimeBinding({ home, adapter: 'codex' }), { code: 'collection_missing' });
+    assert.deepEqual(bind('codex').expected_names, EXPECTED_CODEX.filter((name) => name !== 'loopos'));
+    assert.equal(bind('cursor').expected_names.includes('loopos-review'), false);
+    for (const [adapter, path, target] of [
+      ['cursor', '.cursor/skills-cursor/loopos', 'missing'],
+      ['claude', '.claude/skills/loopos-review', 'missing'],
+      ['codex', '.codex/skills/alias', join(shared, 'loopos')],
+      ['claude', '.agents/skills/loopos', 'missing'],
+    ]) {
+      const link = join(home, path);
+      mkdirSync(join(link, '..'), { recursive: true });
+      symlinkSync(target, link);
+      assert.throws(() => bind(adapter), { code: 'collection_root_drift' });
+      rmSync(link);
+    }
+    for (const retired of [undefined, null, [], 'loopos', ['loopos', 'loopos'], ['langcraft']]) {
+      writeFileSync(policyPath, JSON.stringify({ ...policy, retired_collections: retired }));
+      assert.throws(() => bind('codex'), { code: 'invalid_runtime_policy' });
+    }
+    delete policy.collections.langcraft;
+    writeFileSync(policyPath, JSON.stringify(policy));
+    assert.throws(() => bind('codex'), { code: 'invalid_runtime_policy' });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('LoopOS retirement binds three exact collections and invalidates earlier evidence', () => {
+  const home = fixtureHome();
+  try {
+    const { policyPath } = retirementPolicy(home);
+    const probe = (names, path) => probeRuntime({
+      home, adapter: 'codex', policyPath: path,
+      runner: () => ({ status: 0, stdout: codexPrompt(names, home), stderr: '' }),
+    });
+    const original = probe(EXPECTED_CODEX);
+    recordRuntimeEvidence({ home, evidence: original, confirmation: original.evidence_id });
+    rmSync(join(home, '.agents', 'skills', 'loopos'), { recursive: true });
+    const stale = runtimeStatus({ home, policyPath }).adapters.codex;
+    assert.equal(stale.status, 'STALE');
+    assert.match(stale.reason, /policy_changed/u);
+    assert.match(stale.reason, /collection_binding_changed/u);
+    assert.throws(() => recordRuntimeEvidence({
+      home, evidence: original, confirmation: original.evidence_id, policyPath,
+    }), { code: 'runtime_evidence_binding_mismatch' });
+    assert.equal(probe(EXPECTED_CODEX, policyPath).observations.catalog.policy_conformance, 'fail');
+    const current = probe(EXPECTED_CODEX.filter((name) => name !== 'loopos'), policyPath);
+    assert.deepEqual(current.artifact_binding.collections.map((item) => item.collection_id),
+      ['prodcraft', 'better-skills', 'langcraft']);
+    assert.equal(current.observations.catalog.policy_conformance, 'pass');
+    for (const evidence of [original, current]) {
+      const forged = structuredClone(evidence);
+      forged.artifact_binding = (evidence === original ? current : original).artifact_binding;
+      forged.evidence_id = computeEvidenceId(forged);
+      assert.throws(() => validateRuntimeEvidence(forged), { code: 'invalid_runtime_evidence' });
+    }
+    const relabeled = structuredClone(original);
+    relabeled.deployment_binding = current.deployment_binding;
+    relabeled.artifact_binding = current.artifact_binding;
+    relabeled.evidence_id = computeEvidenceId(relabeled);
+    assert.throws(() => validateRuntimeEvidence(relabeled), { code: 'invalid_runtime_evidence' });
+    recordRuntimeEvidence({ home, evidence: current, confirmation: current.evidence_id, policyPath });
+    assert.equal(runtimeStatus({ home, policyPath }).adapters.codex.status, 'CATALOG_ONLY');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('Codex config must exist as an owner-private real file', () => {
   for (const mutation of ['missing', 'non_private', 'symlink']) {
     const home = fixtureHome();
