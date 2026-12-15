@@ -15,7 +15,7 @@ import {
 import { parseCodexPromptCatalogEntries } from './runtime-adapters.mjs';
 import {
   canonicalJson, collectRuntimeBinding, DEFAULT_RUNTIME_POLICY, loadRuntimePolicy,
-  resolveRuntimeAdapterExecutable, runRuntimeExecutable, sha256,
+  resolveRuntimeAdapterExecutable, runRuntimeExecutable, RuntimeEvidenceError, sha256,
 } from './runtime-evidence.mjs';
 
 export const RUNTIME_PROFILE_SCHEMAS = Object.freeze({
@@ -1320,7 +1320,10 @@ export function statusRuntimeProfile({ home, policyPath = DEFAULT_RUNTIME_POLICY
   const root = normalizedHome(home);
   let plan;
   try { plan = compileRuntimeProfilePlan({ home: root, policyPath, validateCandidate: false }); } catch (error) {
-    if (error instanceof RuntimeProfileError) {
+    const collectionDrift = error instanceof RuntimeEvidenceError && error.status === 'blocked'
+      && ['collection_root_drift', 'collection_member_drift', 'collection_member_missing',
+        'collection_resource_drift', 'collection_missing'].includes(error.code);
+    if (error instanceof RuntimeProfileError || collectionDrift) {
       return { schema_version: RUNTIME_PROFILE_SCHEMAS.status, profile_id: 'default', status: 'BLOCKED', runtime_status: 'UNVERIFIED', issues: [error.code], diagnostic: error.message };
     }
     throw error;

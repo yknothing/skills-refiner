@@ -330,6 +330,27 @@ test('profile plan derives gateway/member exposure without mutating Cursor', () 
   } finally { cleanup(value); }
 });
 
+test('profile status reports unindexed collection entries without allowing a plan', () => {
+  const value = fixture();
+  try {
+    const { home } = value;
+    mkdirSync(join(home, '.agents', 'skills', 'better-skills', 'bs-unindexed'));
+    assert.throws(() => plan(home), { code: 'collection_root_drift' });
+    const status = statusRuntimeProfile({ home });
+    assert.equal(status.schema_version, 'skills-refiner.runtime-profile.status.v1');
+    assert.equal(status.status, 'BLOCKED');
+    assert.equal(status.runtime_status, 'UNVERIFIED');
+    assert.deepEqual(status.issues, ['collection_root_drift']);
+    assert.match(status.diagnostic, /better-skills: unindexed collection entry bs-unindexed/u);
+    const result = spawnSync(process.execPath, [
+      join(import.meta.dirname, '../lib/runtime-cli.mjs'), 'runtime', 'profile', 'status', '--json',
+    ], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
+    assert.equal(result.status, 10, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), status);
+    assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8'), value.config);
+  } finally { cleanup(value); }
+});
+
 test('operation artifacts without an active profile are reported as orphaned control', () => {
   const value = fixture();
   try {
