@@ -1,10 +1,11 @@
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { arch, platform, release } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import {
-  RUNTIME_SCHEMAS, collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion,
+  CURSOR_MENU_NAME, CURSOR_MENU_LIMIT, RUNTIME_SCHEMAS, collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion,
   resolveRuntimeAdapterExecutable, runRuntimeExecutable, runtimeEntityId, sha256,
   validateRuntimeEvidence,
 } from './runtime-evidence.mjs';
@@ -55,8 +56,7 @@ function executionResult(result) {
   return { outcome: 'spawn_error', exit_code: null, signal: null, failure_class: 'unknown' };
 }
 
-function decodingResult(error, notApplicable = false) {
-  if (notApplicable) return { outcome: 'not_applicable', error_code: null };
+function decodingResult(error) {
   return error
     ? { outcome: 'invalid', error_code: error.code ?? 'unknown' }
     : { outcome: 'parsed', error_code: null };
@@ -234,7 +234,7 @@ function resultForCatalog(observedEntries, binding, baseResult = 'pass', { ident
 
 function baseEvidence({
   adapter, adapterVersion, runtimeBuild = adapterVersion, commandContract, binding, catalog,
-  executableIdentity, raw, authState, sourceKind, limitations, probeResult,
+  executableIdentity, raw, authState, sourceKind, limitations, probeResult, menuSummary,
 }) {
   const evidence = {
     schema_version: RUNTIME_SCHEMAS.evidence,
@@ -248,7 +248,7 @@ function baseEvidence({
       executable_identity: executableIdentity,
       host_environment: { platform: platform(), architecture: arch(), os_release: release(), node_version: process.version },
       command_contract: commandContract,
-      session_kind: adapter === 'codex' ? 'native_prompt_render' : adapter === 'claude' ? 'fresh_no_persistence' : 'native_status_only',
+      session_kind: adapter === 'codex' ? 'native_prompt_render' : adapter === 'claude' ? 'fresh_no_persistence' : 'native_skills_menu',
       cwd: process.cwd(),
       auth_state: authState,
       sandbox_mode: 'read_only_probe',
@@ -273,6 +273,7 @@ function baseEvidence({
     },
     evidence: {
       source_kind: sourceKind,
+      ...(menuSummary ? { menu: menuSummary } : {}),
       command_argv_redacted: commandContract,
       stdout_sha256: sha256(raw.stdout ?? ''),
       stderr_sha256: sha256(raw.stderr ?? ''),
@@ -351,16 +352,34 @@ export function probeRuntime({
       probeResult: { execution, decoding },
     });
   }
-  const result = runRuntimeExecutable(
-    executable, ['status'], { encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024 }, runner,
-  );
-  const execution = executionResult(result);
-  const catalog = resultForCatalog([], binding, execution.failure_class === 'not_found' ? 'unsupported' : 'blocked');
+  const args = ['--mode', 'ask'];
+  const helper = fileURLToPath(new URL('./cursor-menu.py', import.meta.url));
+  const result = runRuntimeExecutable(executable, args,
+    { encoding: 'utf8', timeout: 110_000, maxBuffer: MAX_OUTPUT },
+    (path, argv, options) => runner('python3', ['-I', '-B', helper, path, ...argv], options));
+  const execution = executionResult(result.status === 124 ? { error: { code: 'ETIMEDOUT' } } : result);
+  let menu = null;
+  if (execution.outcome === 'exit_zero') {
+    try {
+      const parsed = JSON.parse(result.stdout);
+      if (Number.isSafeInteger(parsed?.count) && parsed.count > 0 && parsed.count <= 4096
+          && Array.isArray(parsed.names) && Array.isArray(parsed.rejected)
+          && parsed.names.length + parsed.rejected.length === parsed.count
+          && [...parsed.names, ...parsed.rejected].every((name) => (
+            typeof name === 'string' && name.length <= 256 && CURSOR_MENU_NAME.test(name)
+          ))) menu = parsed;
+    } catch { /* Never infer a catalog from an incomplete menu. */ }
+  }
+  const entries = [...new Set(menu?.names ?? [])].map((name) => ({ name, catalog_path: null, canonical_path: null }));
+  const catalog = resultForCatalog(entries, binding, menu ? 'pass' : 'blocked');
   return baseEvidence({
     adapter, adapterVersion, executableIdentity: executable,
-    commandContract: ['cursor-agent', 'status'], binding, catalog,
-    raw: { stdout: result.stdout, stderr: result.stderr }, authState: /not logged in/iu.test(`${result.stdout}\n${result.stderr}`) ? 'not_logged_in' : 'blocked', sourceKind: 'native_status',
-    limitations: ['Cursor CLI exposes no native catalog command in this build', 'static implementation evidence does not qualify current runtime discovery'],
-    probeResult: { execution, decoding: decodingResult(null, true) },
+    commandContract: ['cursor-agent', ...args], binding, catalog,
+    raw: { stdout: result.stdout, stderr: result.stderr },
+    authState: 'unverified', sourceKind: 'native_skills_menu',
+    limitations: [CURSOR_MENU_LIMIT],
+    menuSummary: { rows: menu?.count ?? 0, rejected: menu?.rejected ?? [] },
+    probeResult: { execution, decoding: menu ? decodingResult(null)
+      : { outcome: 'invalid', error_code: 'menu_incomplete' } },
   });
 }

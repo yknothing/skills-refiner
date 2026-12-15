@@ -1489,3 +1489,107 @@ test('record rejects self-hashed deployment metadata that is not the observed bi
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('Cursor enumerates the native menu without promoting authentication or identity', () => {
+  const home = fixtureHome();
+  try {
+    const expected = collectRuntimeBinding({ home, adapter: 'cursor' }).expected_names;
+    const names = [...expected, expected[0], 'X MCP guide'];
+    const evidence = probeRuntime({
+      home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+      runner: (command, args, options) => {
+        assert.equal(command, 'python3');
+        assert.equal(options.shell, false);
+        assert.deepEqual(args.slice(-3), [realpathSync(join(runtimeBinRoot, 'cursor-agent')), '--mode', 'ask']);
+        return { status: 0, stdout: JSON.stringify({ count: names.length + 1, names, rejected: ['invalid-header'] }) };
+      },
+    });
+    assert.equal(evidence.probe.auth_state, 'unverified');
+    const other = structuredClone(evidence);
+    other.probe.cwd = join(home, 'another-workspace');
+    other.evidence_id = computeEvidenceId(other);
+    assert.throws(() => recordRuntimeEvidence({ home, evidence: other, confirmation: other.evidence_id }),
+      /deployment or policy changed/u);
+    assert.equal(evidence.observations.catalog.policy_conformance, 'pass');
+    assert.equal(evidence.observations.catalog.identity_conformance, 'unverified');
+    assert.equal(evidence.observations.catalog.observed_count, expected.length + 1);
+    assert.equal(evidence.effective_predicates.runtime_qualified, false);
+    assert.deepEqual(evidence.evidence.menu, { rows: names.length + 1, rejected: ['invalid-header'] });
+    for (const change of [
+      (e) => { e.probe.session_kind = 'native_status_only'; },
+      (e) => { e.probe.auth_state = 'available'; },
+      (e) => { e.evidence.menu.rows = 1; },
+      (e) => { e.evidence.source_kind = 'native_status'; },
+      (e) => { e.probe_result.execution = { outcome: 'exit_nonzero', exit_code: 1, signal: null, failure_class: 'unknown' }; },
+    ]) {
+      const copy = structuredClone(evidence);
+      change(copy);
+      copy.evidence_id = computeEvidenceId(copy);
+      assert.throws(() => validateRuntimeEvidence(copy));
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('Cursor blocks partial menus and distinguishes missing skills from transport failures', () => {
+  const home = fixtureHome();
+  try {
+    const probe = (value, status = 0) => probeRuntime({
+      home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+      runner: () => ({ status, stdout: JSON.stringify(value) }),
+    });
+    const menu = { count: 2, names: ['pc-prodcraft'], rejected: ['langcraft'] };
+    for (const value of [{ isAuthenticated: true }, { ...menu, count: 3 }, { ...menu, names: ['../x'] }]) {
+      const failed = probe(value);
+      assert.equal(failed.observations.catalog.result, 'blocked');
+      assert.equal(failed.observations.catalog.observed_count, 0);
+    }
+    assert.equal(probe(menu, 124).probe_result.execution.failure_class, 'timeout');
+    const observed = probe(menu);
+    assert.equal(observed.observations.catalog.probe_outcome, 'pass');
+    assert.equal(observed.observations.catalog.result, 'fail');
+    assert.ok(observed.observations.catalog.missing_expected.includes('langcraft'));
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Exercise the real PTY reader. Only the external cursor-agent is a fixture.
+test('Cursor menu requires the exact slash command and a complete sequence of selected rows', () => {
+  const home = fixtureHome();
+  const bin = mkdtempSync(join(tmpdir(), 'cursor-menu-'));
+  try {
+    const path = join(bin, 'cursor-agent');
+    const run = (mode) => {
+      writeFileSync(path, `#!/usr/bin/env python3
+import os, sys, tty
+assert sys.argv[1:] == ['--mode', 'ask']
+tty.setraw(0)
+def emit(text):
+    print(text, flush=True)
+emit('Ask (shift+tab to cycle)')
+assert sys.stdin.buffer.read(7) == b'/skills'
+emit('${mode}' == 'trust' and 'Trust this project? → /skills Open skills menu' or '→ /skills Open skills menu')
+assert os.read(0, 1) == b'\\r'
+items = ['sample (user)', 'bad (plugin)', 'sample (user)']
+emit('Skills (3 skills)\\n→ + Create new skill\\n' + '\\n'.join(items) + '\\nEsc to close')
+for i, item in enumerate(items):
+    assert sys.stdin.buffer.read(3) == b'\\x1b[B'
+    if '${mode}' == 'skipped' and i == 1:
+        item = 'other (user)'
+    emit('→ ' + item + (' • Error parsing skill' if i == 1 else '') + '\\nEsc to close')
+assert sys.stdin.buffer.read(2) == b'\\x1b\\x04'
+`, { mode: 0o700 });
+      return probeRuntime({
+        home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+        executableResolver: () => resolveRuntimeExecutable('cursor-agent', { env: { PATH: bin } }),
+      });
+    };
+    const ok = run('ok');
+    assert.deepEqual(ok.observations.catalog.observed_names, ['sample']);
+    assert.deepEqual(ok.evidence.menu, { rows: 3, rejected: ['bad'] });
+    for (const mode of ['trust', 'skipped']) {
+      assert.equal(run(mode).observations.catalog.probe_outcome, 'blocked');
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
