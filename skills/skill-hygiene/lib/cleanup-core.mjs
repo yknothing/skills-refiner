@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute } from 'node:path';
 
 import {
   SCHEMAS,
+  NESTED_PROJECTIONS,
   computeItemHash,
   computePlanHash,
   deriveTransactionId,
@@ -619,6 +620,20 @@ function eligibility(entry, scan) {
       review_only_reason: 'outside_governance_scope',
       action_scope: { kind: 'none', target_mutated: false },
     };
+  }
+  if (entry.location.includes('/') && (entry.location.split('/').length > 2
+      || ['.trae/builtin_skills', '.manus/user-skills'].includes(entry.location))) {
+    const leaf = basename(entry.entry_path);
+    const home = dirname(dirname(dirname(entry.active_root)));
+    if (!NESTED_PROJECTIONS.includes(entry.location) || entry.entry_kind !== 'broken_symlink'
+        || !['../../../.agents/skills/' + leaf, home + '/.agents/skills/' + leaf].includes(entry.raw_link_target)) {
+      return {
+        governance_scope: governanceScope,
+        mutation_eligibility: 'review_only',
+        review_only_reason: 'nested_projection_protected',
+        action_scope: { kind: 'none', target_mutated: false },
+      };
+    }
   }
   if (entry.entry_kind === 'symlink' || entry.entry_kind === 'broken_symlink') {
     return {

@@ -540,6 +540,33 @@ test('helper response parsing rejects malformed, oversized, and unknown response
   );
 });
 
+test('nested consumers allow only dangling direct same-name projections', async () => {
+  const activeRoot = join(home, '.config/opencode/skills');
+  const entry = join(activeRoot, 'nested-test');
+  const link = '../../../.agents/skills/nested-test';
+  mkdirSync(activeRoot, { recursive: true });
+  symlinkSync(link, entry);
+  const candidate = symlinkCandidate(entry, activeRoot, link, 'broken_symlink');
+  const id = await adapter.inspectForPlan(entry, activeRoot, candidate);
+  assert.equal(id.entry_kind, 'broken_symlink');
+  const target = join(home, '.agents/skills/nested-test');
+  symlinkSync('another-missing-target', target);
+  await assert.rejects(adapter.inspectForPlan(entry, activeRoot, candidate),
+    expectAdapterError('blocked', 'target_reappeared'));
+  unlinkSync(target);
+  mkdirSync(target);
+  await assert.rejects(adapter.inspectForPlan(entry, activeRoot, candidate),
+    expectAdapterError('blocked', 'target_reappeared'));
+  await assert.rejects(adapter.inspectForPlan(entry, activeRoot, symlinkCandidate(entry, activeRoot, link)),
+    expectAdapterError('review_only', 'nested_projection_protected'));
+  const other = join(activeRoot, 'other');
+  const raw = '../../../.agents/skills/alias';
+  symlinkSync(raw, other);
+  await assert.rejects(adapter.inspectForPlan(other, activeRoot, symlinkCandidate(other, activeRoot, raw, 'broken_symlink')),
+    expectAdapterError('blocked', 'unexpected_target'));
+  assert.equal(readlinkSync(entry), link);
+});
+
 test('path authorization rejects relative, nested, unknown, and symlinked active roots', async () => {
   await assert.rejects(
     adapter.inspectForPlan('relative/skill', installedRoot, installedCandidateValue),

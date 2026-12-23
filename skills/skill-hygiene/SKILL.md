@@ -161,6 +161,20 @@ while that original payload remains quarantined, and running Agents may cache
 old skill state. Never automatically re-quarantine a rehydrated entry; review it
 again.
 
+## Nested projection review
+
+The full scan also covers known Pi, XDG and Gemini skill roots. A backup,
+a plugin cache or a project is never an additional cleanup root. When only
+the nested distributions need independent inspection, use
+`cleanup review --nested-projections-only` and the same option on
+`cleanup plan` with the exact `--retire-paths` selector. This scope does
+not attest to source collection health. It cannot authorize directory
+changes, working links, arbitrary targets, aliases, or automatic relinking.
+The native transaction requires the same-name child to be absent from the
+real shared store at apply and restore. If the target returns, stop and
+review rather than activating it implicitly. Preserve existing Keep
+decisions and follow the same confirmation, partition and undo rules.
+
 ## Choose the operational mode
 
 For ordinary health review, continue with the scan and analysis below. Load

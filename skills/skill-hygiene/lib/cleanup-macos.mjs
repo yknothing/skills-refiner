@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   SCHEMAS,
+  NESTED_PROJECTIONS,
   canonicalJson,
   computeIdentityHash,
   computeObservationIdentityHash,
@@ -37,6 +38,7 @@ const GITHUB_REPOSITORY_ID = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/u;
 const SHA256_IDENTIFIER = /^sha256:[0-9a-f]{64}$/u;
 const STATIC_ACTIVE_ROOTS = new Set([
+  ...NESTED_PROJECTIONS,
   '.warp/skills',
   '.agents/skills',
   '.claude/skills',
@@ -825,6 +827,13 @@ export function createMacosAdapter({ home = process.env.HOME, forceCompile = fal
       const helper = helperForObservationIdentity(verifiedHome, observation);
       const expectedKind = observation.entry_kind;
 
+      if (NESTED_PROJECTIONS.includes(relative(verifiedHome, activeRoot))) {
+        if (expectedKind !== 'broken_symlink') fail('review_only', 'nested_projection_protected');
+        const target = join(verifiedHome, '.agents', 'skills', basename(entryPath));
+        const raw = Buffer.from(observation.raw_link_target_base64, 'base64').toString();
+        if (![target, relative(activeRoot, target)].includes(raw)) fail('blocked', 'unexpected_target');
+        if (lstatSync(target, { throwIfNoEntry: false })) fail('blocked', 'target_reappeared');
+      }
       let receiptSha256 = null;
       let treeSha1 = null;
       if (expectedKind === 'directory') {

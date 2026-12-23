@@ -21,6 +21,17 @@ export const SCHEMAS = Object.freeze({
   postScan: 'skills-refiner.cleanup.post-scan.v1',
 });
 
+// Keep in sync with the native allowlist. Never grant directory authority here.
+export const NESTED_PROJECTIONS = Object.freeze([
+  '.pi/agent/skills',
+  '.config/agents/skills',
+  '.config/devin/skills',
+  '.config/github-copilot/skills',
+  '.config/opencode/skills',
+  '.gemini/antigravity/skills',
+  '.gemini/antigravity-ide/skills',
+]);
+
 export const ACTIONS = Object.freeze(['quarantine']);
 export const CLEANUP_BATCH_MAX_ITEMS = 8;
 

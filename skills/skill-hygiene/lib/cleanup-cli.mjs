@@ -14,6 +14,7 @@ import {
   ContractError,
   partitionPlan,
   SCHEMAS,
+  NESTED_PROJECTIONS,
   validatePlan,
 } from './cleanup-contract.mjs';
 import {
@@ -316,9 +317,9 @@ function validateScan(scan) {
   return scan;
 }
 
-function runInstalledScanner() {
+function runInstalledScanner(nested = false) {
   const bash = process.platform === 'win32' ? 'bash' : '/bin/bash';
-  const result = spawnSync(bash, [SCANNER_PATH, '--json'], {
+  const result = spawnSync(bash, [SCANNER_PATH, '--json', ...(nested ? ['--nested-projections-only'] : [])], {
     encoding: 'utf8',
     env: process.env,
     maxBuffer: 64 * 1024 * 1024,
@@ -328,7 +329,12 @@ function runInstalledScanner() {
   if (result.error || result.status !== 0) {
     unsupported('scanner_unavailable', '[ERROR] The installed skill scanner could not run.');
   }
-  return validateScan(parseJson(result.stdout));
+  const scan = validateScan(parseJson(result.stdout));
+  if (nested && (scan.metadata.scope !== 'nested-projections-only'
+      || scan.entries.some((e) => !NESTED_PROJECTIONS.includes(e.location)))) {
+    invalid('invalid_schema', '[ERROR] Expected nested projection evidence.');
+  }
+  return scan;
 }
 
 function keepStoreUnavailableReview(review, reason) {
@@ -368,8 +374,8 @@ function probeKeepState(home = process.env.HOME) {
   }
 }
 
-async function compileLiveReview() {
-  const scan = runInstalledScanner();
+async function compileLiveReview(nested = false) {
+  const scan = runInstalledScanner(nested);
   const review = compileReview(scan, {
     executionEligible: true,
     source: 'live_scan',
@@ -576,7 +582,16 @@ function rejectUnknownOptions(args, allowed) {
   }
 }
 
-async function runReview(args) {
+function nestedReviewOptions(args) {
+  const filtered = args.filter((arg) => arg !== '--nested-projections-only');
+  const nested = filtered.length !== args.length;
+  if (nested && (filtered.length + 1 !== args.length || filtered.some((arg) =>
+    ['--scan', '--persist-keep', '--decisions'].includes(arg)))) invalid();
+  return { args: filtered, nested };
+}
+
+async function runReview(rawArgs) {
+  const { args, nested } = nestedReviewOptions(rawArgs);
   rejectUnknownOptions(args, new Set(['--scan', '--output']));
   const scanPath = parseNamedFileOption(args, '--scan');
   const outputPath = parseNamedFileOption(args, '--output');
@@ -587,7 +602,7 @@ async function runReview(args) {
       source: 'offline_scan',
     });
   } else {
-    review = (await compileLiveReview()).review;
+    review = (await compileLiveReview(nested)).review;
   }
   return outputPath ? writeJsonOutputExclusive(outputPath, review, 'review') : review;
 }
@@ -619,7 +634,8 @@ function decisionsFromRetirePaths(review, selectorPath) {
   };
 }
 
-async function runPlan(args) {
+async function runPlan(rawArgs) {
+  const { args, nested } = nestedReviewOptions(rawArgs);
   const persistIndexes = args
     .map((argument, index) => (argument === '--persist-keep' ? index : -1))
     .filter((index) => index >= 0);
@@ -636,7 +652,7 @@ async function runPlan(args) {
   if (outputPath !== null && partitionDirectory !== null) invalid();
 
   const savedReview = readJsonFile(reviewPath);
-  const live = await compileLiveReview();
+  const live = await compileLiveReview(nested);
   const freshReview = live.review;
   if (savedReview?.schema_version !== SCHEMAS.review
       || savedReview.review_fingerprint !== freshReview.review_fingerprint) {
@@ -1574,8 +1590,8 @@ function helpText() {
     '',
     'Usage:',
     '  skills-refiner setup-cli [--node ABS] [--target ABS] [--confirm DIGEST] [--json]',
-    '  skills-refiner cleanup review [--scan FILE] [--output FILE] [--json]',
-    `  skills-refiner cleanup plan --review FILE (--decisions FILE | --retire-paths FILE) [--output FILE | --partition-dir DIR] [--persist-keep] [--json]  # max ${CLEANUP_BATCH_MAX_ITEMS} items per executable plan`,
+    '  skills-refiner cleanup review [--scan FILE | --nested-projections-only] [--output FILE] [--json]',
+    `  skills-refiner cleanup plan [--nested-projections-only] --review FILE (--decisions FILE | --retire-paths FILE) [--output FILE | --partition-dir DIR] [--persist-keep] [--json]  # max ${CLEANUP_BATCH_MAX_ITEMS} items per executable plan`,
     '  skills-refiner cleanup partition --plan FILE --output-dir DIR [--json]',
     '  skills-refiner cleanup apply --plan FILE --confirm HASH [--post-scan] [--json]',
     '  skills-refiner cleanup status TRANSACTION_ID [--json]',
