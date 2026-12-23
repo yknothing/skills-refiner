@@ -31,6 +31,7 @@ print_help() {
 
 用法:
   skill-panorama [--agents claude,cursor,codex] [--yes] [--json]
+                 [--governance] [--baseline FILE] [--magpie-library FILE] [--supplement FILE]
                  [--stdout-only] [--share] [--copy-cwd] [--help]
 
 详见: skills/skills-panorama/SKILL.md

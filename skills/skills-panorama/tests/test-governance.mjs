@@ -1,0 +1,118 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { compareInventory, governanceSnapshot } from '../lib/panorama-governance.mjs';
+import { parseArgv } from '../lib/panorama-cli.mjs';
+
+function fixture(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'governance-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.agents/skills/demo');
+  const entry = join(home, '.config/opencode/skills/demo');
+  for (const d of [dir, join(home, '.config/opencode/skills'), join(home, 'library/skills')]) mkdirSync(d, { recursive: true });
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: demo\ndescription: sample\n---\n');
+  writeFileSync(join(dir, 'helper.js'), 'a');
+  symlinkSync(dir, entry);
+  symlinkSync(dir, join(home, 'library/skills/demo'));
+  const library = join(home, 'library.json');
+  writeFileSync(library, JSON.stringify({ mcp: [{ token: 'NEVER_PRINT' }], skills: [
+    { name: 'demo', agents: ['opencode', 'not-a-host'], from: 'vendor/demo' },
+  ] }));
+  const scan = { topology: { '.agents/skills': {}, '.config/opencode/skills': {} }, entries: [
+    { entry_path: dir, entry_kind: 'directory', name: 'demo', canonical_dir: dir },
+    { entry_path: entry, entry_kind: 'symlink', raw_link_target: dir, name: 'demo', canonical_dir: dir },
+  ] };
+  const origin = { observed_path: dir, source: { repository_id: 'owner/skills' },
+    evidence_state: { source: 'receipt_declared' }, version: { value: '1.0' } };
+  const doc = { collectors: { status: 'COMPLETE' }, entries: [
+    { provenance_lifecycle: { variants: [{ observations: [origin] }] } },
+  ] };
+  const snapshot = () => governanceSnapshot({ doc, scan, home, library });
+  return { dir, home, entry, library, snapshot, origin, doc, scan };
+}
+
+test('full scope is explicit and never silently accepts a partial agent list', () => {
+  assert.equal(parseArgv([]).governance, undefined);
+  assert.equal(parseArgv(['--baseline', 'before.json']).agents, 'all');
+  assert.equal(parseArgv(['--governance', '--skip-provenance-tree']).skipProvenanceTree, false);
+  assert.throws(() => parseArgv(['--agents', 'codex', '--governance']));
+  assert.throws(() => parseArgv(['--magpie-library']));
+  assert.throws(() => parseArgv(['--governance', '--share']));
+  assert.throws(() => parseArgv(['--governance', '--copy-cwd']));
+  assert.equal(parseArgv(['--baseline', 'latest.json']).stdoutOnly, true);
+});
+
+test('one shared bundle, two observations, declarations do not invent a revision', (t) => {
+  const { snapshot, dir, origin } = fixture(t);
+  const a = snapshot();
+  assert.equal(a.physical_trees, 1);
+  assert.equal(a.items.length, 2);
+  assert.equal(a.items[1].source, 'owner/skills');
+  assert.equal(a.items[1].revision, null);
+  assert.equal(a.items[1].evidence, 'receipt_declared');
+  assert.equal(a.selections.find((s) => s.agent === 'opencode').state, 'same_target');
+  assert.equal(a.selections.find((s) => s.agent === 'not-a-host').state, 'unmapped');
+  assert.equal(JSON.stringify(a).includes('NEVER_PRINT'), false);
+  assert.equal(compareInventory(a, snapshot()).status, 'unchanged');
+  writeFileSync(join(dir, 'helper.js'), 'b');
+  const diff = compareInventory(a, snapshot());
+  assert.equal(diff.status, 'changed');
+  assert.deepEqual(diff.changes.map((c) => c.fields), [['tree_sha256'], ['tree_sha256']]);
+  origin.version.value = '2.0';
+  assert.ok(compareInventory(a, snapshot()).changes.every((c) => c.fields.includes('version')));
+});
+
+test('scope loss, stale observations and child links do not establish a clean comparison', (t) => {
+  const { snapshot, scan, dir, entry } = fixture(t);
+  const a = snapshot();
+  unlinkSync(entry);
+  assert.equal(snapshot().complete, false);
+  scan.entries.pop();
+  delete scan.topology['.config/opencode/skills'];
+  const diff = compareInventory(a, snapshot());
+  assert.equal(diff.status, 'incomplete');
+  assert.deepEqual(diff.changes[0].fields, ['not_observed']);
+  symlinkSync('/dev/null', join(dir, 'nested'));
+  assert.equal(snapshot().gaps[0].reason, 'unsupported_tree_entry');
+  assert.throws(() => compareInventory({ ...a, items: [a.items[0], a.items[0]] }, a));
+});
+
+test('manager selections never imply installation and reject unsafe names', (t) => {
+  const { snapshot, library, entry } = fixture(t);
+  const old = snapshot();
+  unlinkSync(entry);
+  assert.equal(snapshot().selections.find((s) => s.agent === 'opencode').state, 'unresolved');
+  writeFileSync(library, '{"skills":[]}');
+  assert.equal(compareInventory(old, snapshot()).selection_changed, true);
+  writeFileSync(library, '{"skills":[{"name":"../escape","agents":["codex"]}]}');
+  assert.throws(snapshot, /invalid_magpie_selection/);
+});
+
+test('explicit plugin files and stale receipts stay separate from global source claims', (t) => {
+  const { home, doc, scan, dir } = fixture(t);
+  const path = join(home, '.claude/plugins/cache/main/acme/1.2/skills/plugin');
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'SKILL.md'), 'plugin');
+  const supplementFile = join(home, 'supplement.json');
+  writeFileSync(supplementFile, JSON.stringify([{ scope: 'plugin', path }]));
+  const writeLock = (source) => writeFileSync(join(home, '.agents/.skill-lock.json'), JSON.stringify({
+    version: 3, skills: { demo: { source }, absent: { source: 'https://secret.invalid/?token=no' } },
+  }));
+  writeLock('org/one');
+  const run = () => governanceSnapshot({ doc, scan, home, supplementFile });
+  const a = run();
+  assert.equal(a.items.length, 3);
+  assert.equal(a.items.find((e) => e.path === path).source, null);
+  assert.equal(a.items.find((e) => e.path === path).cache.label, '1.2');
+  assert.equal(a.items.find((e) => e.path === dir).evidence, 'receipt_declared');
+  assert.equal(a.receipt.records[1].state, 'no_direct_entry');
+  assert.equal(a.receipt.records[1].source, null);
+  writeLock('org/two');
+  assert.equal(compareInventory(a, run()).receipt_changed, true);
+  unlinkSync(join(path, 'SKILL.md'));
+  assert.equal(compareInventory(a, run()).status, 'incomplete');
+  writeFileSync(supplementFile, '[{"scope":"plugin","path":"../escape"}]');
+  assert.throws(run, /invalid_supplement/);
+});

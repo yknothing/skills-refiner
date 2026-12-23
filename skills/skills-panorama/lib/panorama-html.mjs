@@ -139,6 +139,28 @@ function renderEntry(entry, index, doc) {
 }
 
 /** Render the complete document before JavaScript adds optional filtering. */
+function renderGovernance(g) {
+  if (!g) return '';
+  const change = g.comparison;
+  const status = { incomplete: '无法完整比较', changed: '有变化', unchanged: '未见变化' };
+  return '<section class="panel runtime"><h2>来源与版本核对</h2>' + facts([
+    ['摘要完整性', g.complete ? '完整' : '有缺口'],
+    ['基线对比', change ? status[change.status] : '首次观察'],
+    ['已核对目录', g.physical_trees], ['缺少来源的入口', g.unknown_origin],
+    ['失效入口', g.broken], ['发生变化的入口', change?.changes.length ?? '未比较'],
+    ['安装记录', g.receipt?.records.length ?? '未提供'],
+    ['有记录但没有同路径入口', g.receipt?.records.filter((r) => r.state === 'no_direct_entry').length ?? '未提供'],
+    ['安装记录变化', change ? (change.receipt_changed ? '有变化' : '未见变化') : '未比较'],
+    ['额外核对目录', g.supplement.length], ['插件缓存版本标识', g.cache_coordinates],
+    ['Magpie 分发选择', g.library ? g.selections.length : '未提供'],
+    ['Magpie 选择变化', change && g.library ? (change.selection_changed ? '有变化' : '未见变化') : '未比较'],
+  ]) + '<p>目录摘要用于发现文件变化。来源声明、分发选择与实际加载分别核对。</p>'
+    + [['入口变化', change?.changes], ['未核实目录', g.gaps], ['Magpie 期望与实测', g.selections],
+      ['安装记录及内容绑定', g.receipt?.records], ['逐入口版本及摘要', g.items]].filter(([, rows]) => rows?.length)
+      .map(([label, rows]) => '<details class="evidence"><summary>' + label + '（' + rows.length
+        + '）</summary><pre>' + html(json(rows)) + '</pre></details>').join('') + '</section>';
+}
+
 export function renderPanoramaHtml(doc, options = {}) {
   if (!doc || !Array.isArray(doc.entries) || !Array.isArray(doc.agents) || !doc.summary) {
     throw new TypeError('HTML report requires a panorama document with entries, agents and summary');
@@ -166,7 +188,7 @@ export function renderPanoramaHtml(doc, options = {}) {
     EMPTY_HIDDEN: doc.entries.length ? 'hidden' : '',
     DETAIL_EMPTY_HIDDEN: doc.entries.length ? 'hidden' : '',
     ENTRY_DETAILS: doc.entries.map((entry, index) => renderEntry(entry, index, doc)).join(''),
-    COLLECTOR_DETAILS: `<details class="evidence"><summary>采集范围与错误详情</summary><pre>${html(json({ collectors: doc.collectors, notes: doc.notes, agents: doc.agents }))}</pre></details>`,
+    COLLECTOR_DETAILS: renderGovernance(doc.governance) + `<details class="evidence"><summary>采集范围与错误详情</summary><pre>${html(json({ collectors: doc.collectors, notes: doc.notes, agents: doc.agents }))}</pre></details>`,
     COLLECTION_DETAILS: (doc.managed_collections ?? []).length ? `<section class="panel runtime"><div class="panel-head"><h2>托管的技能集合</h2><p class="muted small">查看各集合的文件检查和运行验证结果。</p></div><div class="runtime-grid">${doc.managed_collections.map((collection) => `<section class="runtime-adapter"><h3>${html(collection.collection_id)}</h3>${facts([['文件系统', collection.status], ['运行时', collection.runtime_status]])}<details class="evidence"><summary>集合检查数据</summary><pre>${html(json(collection))}</pre></details></section>`).join('')}</div></section>` : '',
     RUNTIME: Object.entries(doc.runtime_truth_matrix?.adapters ?? {}).map(([agent, truth]) => `<section class="runtime-adapter"><h3>${html(agent)}</h3>${facts([
       ['文件系统', truth.filesystem?.result], ['部署配置', truth.deployment?.result], ['技能发现', truth.catalog?.result],

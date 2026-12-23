@@ -21,6 +21,7 @@ import {
   saveCoverageConfig,
   shouldRunWizard,
 } from './panorama-config.mjs';
+import { governanceSnapshot } from './panorama-governance.mjs';
 import { collectPanoramaInputs } from './panorama-collect.mjs';
 import { normalizePanoramaRows } from './panorama-normalize.mjs';
 import { attachGapClasses } from './panorama-gaps.mjs';
@@ -47,6 +48,10 @@ function printHelp() {
   --json            stdout 打印权威 JSON（仍默认写 latest.*，除非 --stdout-only）
   --skip-provenance-tree  转发给 skill-scan（默认开启）
   --no-skip-provenance-tree  关闭上述加速
+  --governance      核对所有已发现入口和技能目录的文件摘要
+  --baseline <file> 与保留的全景 JSON 基线比较，自动启用 --governance
+  --supplement <file>  只读补充项目、插件和系统技能目录的明确清单
+  --magpie-library <file>  只读对照 Magpie 的 library.json，自动启用 --governance
   --hygiene-root <path>  显式指定 skill-hygiene 根目录
   --help, -h        显示帮助
 `;
@@ -103,6 +108,18 @@ export function parseArgv(argv) {
         options.agents = argv[index];
         break;
       }
+      case '--governance':
+        options.governance = true;
+        break;
+      case '--baseline':
+      case '--supplement':
+      case '--magpie-library': {
+        const key = token === '--baseline' ? 'baseline' : token === '--supplement' ? 'supplementFile' : 'library';
+        if (!argv[index + 1] || argv[index + 1].startsWith('-') || options[key]) throw new Error('需要唯一的文件路径');
+        options[key] = resolve(argv[++index]);
+        options.governance = true;
+        break;
+      }
       case '--hygiene-root': {
         index += 1;
         if (index >= argv.length) throw new Error('--hygiene-root 需要参数');
@@ -112,6 +129,13 @@ export function parseArgv(argv) {
       default:
         throw new Error(`未知参数: ${token}`);
     }
+  }
+  if (options.governance) {
+    if (options.agents && options.agents !== 'all') throw new Error('全局治理需要 --agents all');
+    if (options.share || options.copyCwd) throw new Error('治理明细仅支持私有输出');
+    if (options.baseline) options.stdoutOnly = true;
+    options.agents = 'all';
+    options.skipProvenanceTree = false;
   }
   return options;
 }
@@ -246,6 +270,12 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
 
   let written;
   try {
+    if (options.governance) {
+      doc.governance = governanceSnapshot({
+        doc, scan: collected.scan, home, library: options.library, baseline: options.baseline,
+        receiptCheck: !options.skipProvenanceTree, supplementFile: options.supplementFile,
+      });
+    }
     written = writePanoramaOutputs({
       home,
       doc,
@@ -273,6 +303,14 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
       process.stdout.write(`  可分享 HTML: ${written.shareHtmlPath}\n`);
     }
     process.stdout.write(`条目 ${doc.summary.total}；齐全 ${doc.summary.gap_counts['齐全']}；缺口见报告。\n`);
+  }
+  if (doc.governance) {
+    const { comparison, complete } = doc.governance;
+    if (!complete || comparison?.status === 'incomplete') {
+      process.stderr.write('[DEGRADED] 治理证据不完整或基线范围不同。\n');
+      return EXIT_CODES.collectorFailed;
+    }
+    if (comparison?.status === 'changed') return 4;
   }
   if (collected.collectorStatus !== 'COMPLETE') {
     process.stderr.write(`[DEGRADED] 收集器不完整: ${collected.degradedReasons.join(', ')}\n`);
