@@ -517,4 +517,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines.
 
 ## License
 
-MIT
+MITNC-1.0 — see [LICENSE](LICENSE).
