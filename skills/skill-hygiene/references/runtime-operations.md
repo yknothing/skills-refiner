@@ -37,6 +37,15 @@ Remove stale projections through their owner first. Shared and adapter roots
 are checked for old entries and direct aliases. A fresh observation is required
 after changing policy. Other hosts retain the four-collection default.
 
+For collection-wide retirement, install that policy at
+`~/.agents/skills/skill-hygiene/references/runtime-policy.json`. An explicit
+retirement there blocks collection plan, apply, repair, undo and recovery.
+When its digest matches the private active runtime profile, runtime commands
+also select it by default. Explicit `--policy` still controls runtime commands.
+`RETIRED` means the historical generation remains recorded with no live
+members or projections in the checked roots. It grants no runtime evidence.
+Other ledger errors, interrupted operations and residual links remain visible.
+
 Use owner-private temporary files, inspect the exact profile plan, and confirm
 only the returned `plan_hash`:
 

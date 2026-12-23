@@ -736,6 +736,22 @@ function validActiveRecord(value) {
     && !Number.isNaN(Date.parse(value.activated_at));
 }
 
+// A bundled policy is not a host decision. Only a matching private deployment
+// record can confirm retirement. A pending declaration still forbids restoration.
+export function hostLooposRetirement(home) {
+  const path = join(home, '.agents/skills/skill-hygiene/references/runtime-policy.json');
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return null;
+  assertSafeAncestors(home, path);
+  if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) {
+    fail('unsafe_path', 'unsafe installed runtime policy');
+  }
+  const loaded = loadRuntimePolicy(path);
+  if (!loaded.policy.retired_collections) return null;
+  const active = readActive(home)?.value;
+  return { path, confirmed: validActiveRecord(active) && active.policy_digest === loaded.digest };
+}
+
 function validateManagedBlockOwnership(home, active, block) {
   if (!active) fail('unowned_managed_block', 'managed block exists without an active controller record', 'recovery_required');
   if (active.value.managed_block_digest !== sha256(block.bytes)) {

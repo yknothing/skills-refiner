@@ -115,9 +115,10 @@ function filesystemTruth(managedCollections) {
     collection_id: collection.collection_id ?? null,
     result: collection.status ?? 'UNVERIFIED',
   }));
-  if (statuses.length === 0) return { result: 'unverified', collections: [] };
+  const active = statuses.filter(({ collection_id: id, result }) => id !== 'loopos' || result !== 'RETIRED');
+  if (active.length === 0) return { result: 'unverified', collections: statuses };
   return {
-    result: statuses.every(({ result }) => result === 'FILESYSTEM_READY') ? 'pass' : 'fail',
+    result: active.every(({ result }) => result === 'FILESYSTEM_READY') ? 'pass' : 'fail',
     collections: statuses,
   };
 }

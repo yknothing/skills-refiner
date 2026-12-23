@@ -129,7 +129,7 @@ function validCollectionStatusEnvelope(value) {
   const expectedKeys = isV2 && value.status !== 'UNMANAGED' ? managedV2Keys : baseKeys;
   if (!exactObjectKeys(value, expectedKeys)
       || !COLLECTION_ID.test(value.collection_id ?? '')
-      || !['FILESYSTEM_READY', 'DRIFTED', 'RECOVERY_REQUIRED', 'UNMANAGED'].includes(value.status)
+      || !['FILESYSTEM_READY', 'DRIFTED', 'RECOVERY_REQUIRED', 'UNMANAGED', 'RETIRED'].includes(value.status)
       || value.scope !== 'filesystem' || value.runtime_status !== 'UNVERIFIED'
       || !validUtcTimestamp(value.observed_at)
       || typeof value.physical_collection_root !== 'string'
@@ -140,6 +140,9 @@ function validCollectionStatusEnvelope(value) {
   if (isV2 && value.status !== 'UNMANAGED'
       && (!['CLEAR', 'OBSERVED', 'ATTENTION_REQUIRED'].includes(value.name_collision_status)
         || !Array.isArray(value.name_collisions) || !Array.isArray(value.management_attention))) return false;
+  if (value.status === 'RETIRED'
+      && (!isV2 || value.collection_id !== 'loopos' || value.issues.length || value.member_count !== 0
+        || value.name_collision_status !== 'CLEAR' || value.management_attention.length || value.name_collisions.length)) return false;
   if (value.status === 'UNMANAGED') {
     return value.operation_id === null && value.plan_hash === null
       && value.source === null && value.lifecycle === null;
@@ -657,9 +660,14 @@ export function approvedMembersFromCollectionArtifacts(collectionList, catalog =
     }
   }
 
+  const retired = new Set();
   const collections = collectionList?.collections;
   if (Array.isArray(collections)) {
     for (const entry of collections) {
+      if (entry?.status === 'RETIRED' && validCollectionStatusEnvelope(entry)) {
+        retired.add(entry.collection_id);
+        continue;
+      }
       ingestRoot(entry?.physical_collection_root, `集合 ${entry.collection_id ?? '?'}`, entry);
     }
   } else {
@@ -669,6 +677,7 @@ export function approvedMembersFromCollectionArtifacts(collectionList, catalog =
   const catalogCollections = catalog?.collections;
   if (catalogCollections && typeof catalogCollections === 'object') {
     for (const [id, entry] of Object.entries(catalogCollections)) {
+      if (retired.has(id)) continue;
       ingestRoot(entry?.collection_root, `catalog:${id}`, null, entry);
     }
   }

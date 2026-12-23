@@ -15,6 +15,9 @@ import {
   createCollectionFileExclusive, createCollectionSymlinkExclusive, ensureMacosHelper, inspectCollectionEntry,
   MacosAdapterError, moveCollectionEntryExclusive, replaceCollectionFileCas, unlinkCollectionSymlinkExact,
 } from './cleanup-macos.mjs';
+import { NESTED_PROJECTIONS } from './cleanup-contract.mjs';
+import { assertLooposRetired } from './runtime-evidence.mjs';
+import { hostLooposRetirement } from './runtime-profile.mjs';
 import { collectionSpec, managedCollectionIds } from './collection-specs.mjs';
 import {
   materializeGitRevision, originTrackingRefsContaining, sourceGitAccess,
@@ -174,6 +177,9 @@ function controllerIdentity(home) {
   const files = [
     import.meta.url,
     new URL('./collection-specs.mjs', import.meta.url),
+    new URL('./runtime-profile.mjs', import.meta.url),
+    new URL('./runtime-evidence.mjs', import.meta.url),
+    new URL('./cleanup-contract.mjs', import.meta.url),
     new URL('./collection-tree.mjs', import.meta.url),
     new URL('./managed-collection-contract.mjs', import.meta.url),
     new URL('./git-source-attestation.mjs', import.meta.url),
@@ -725,7 +731,14 @@ function observeManagedPredecessor({ plan, home, duringUpgrade = false, candidat
   };
 }
 
+function refuseRetired(home, collectionId) {
+  if (collectionId === 'loopos' && hostLooposRetirement(home)) {
+    fail('collection_retired', 'LoopOS retirement policy forbids changing this generation');
+  }
+}
+
 export function compileManagedPlan({ collectionId, home, sourceRoot, revision, now = new Date().toISOString() }) {
+  refuseRetired(home, collectionId);
   const spec = collectionSpec(collectionId);
   const source = inspectManagedSource({ collectionId, sourceRoot, revision });
   const activePlan = loadPlanFromControl(home, collectionId);
@@ -1174,6 +1187,7 @@ function verifyInstalledAgainstPlan(plan) {
 }
 function verifyPreconditions(plan) {
   validateManagedPlan(plan);
+  refuseRetired(plan.home, plan.collection_id);
   if (Number(process.versions.node.split('.')[0]) !== 24 || canonicalJson(controllerIdentity(plan.home)) !== canonicalJson(plan.controller)) fail('controller_drift', 'controller identity changed after planning');
   verifySourceAgainstPlan(plan);
   verifyInstalledAgainstPlan(plan);
@@ -1443,6 +1457,7 @@ function injectFault(phase, requested, killRequested) {
 
 export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPhase = null } = {}) {
   validateManagedPlan(plan);
+  refuseRetired(plan.home, plan.collection_id);
   const paths = operationPaths(plan);
   if (confirmation !== plan.plan_hash) fail('confirmation_mismatch', 'apply confirmation must equal plan hash');
   if (lstatExists(paths.activePath) && plan.predecessor === null) fail('active_generation_exists', `active generation exists for ${plan.collection_id}`);
@@ -1798,6 +1813,39 @@ function catalogIdentityIssues(home, plan, paths, catalog) {
   return issues;
 }
 
+function reconcileRetirement(plan, result) {
+  if (plan.collection_id !== 'loopos' || result.status === 'RECOVERY_REQUIRED') return;
+  const { home } = plan;
+  try {
+    const retirement = hostLooposRetirement(home);
+    if (!retirement) return;
+    result.status = 'DRIFTED';
+    if (!retirement.confirmed) {
+      result.issues.push('RETIREMENT_POLICY_UNCONFIRMED');
+      return;
+    }
+    const extraRoots = [...NESTED_PROJECTIONS, '.cursor/skills-cursor', '.gemini/config/skills',
+      '.trae/builtin_skills', '.manus/user-skills'];
+    assertLooposRetired(home, [
+      ...projectionRoots(home, join(home, '.agents/skills')).map(({ root }) => root),
+      ...plan.agent_roots.map(({ root }) => root),
+      ...extraRoots.map((root) => join(home, root)),
+    ]);
+    const expected = new Set(['COLLECTION_ROOT_MISSING', 'INDEX_MISSING_OR_INVALID',
+      ...plan.agent_roots.map(({ agent }) => `AGENT_EXPOSURE_DRIFT:${agent}`)]);
+    if (result.member_count === 0 && result.name_collision_status === 'CLEAR'
+        && result.issues.includes('COLLECTION_ROOT_MISSING')
+        && result.issues.every((issue) => expected.has(issue))) {
+      result.status = 'RETIRED';
+      result.issues = [];
+    }
+  } catch (error) {
+    result.status = 'DRIFTED';
+    result.issues.push(error.code === 'collection_root_drift'
+      ? 'RETIREMENT_EXPOSURE_CONFLICT' : 'RETIREMENT_VERIFICATION_FAILED');
+  }
+}
+
 export function statusManagedCollection({ collectionId, home }) {
   collectionSpec(collectionId);
   const controlPlan = loadPlanFromControl(home, collectionId);
@@ -1846,6 +1894,7 @@ export function statusManagedCollection({ collectionId, home }) {
   }
   if (result.issues.length > 0 && result.status === 'FILESYSTEM_READY') result.status = 'DRIFTED';
   if (result.issues.some((issue) => issue.startsWith('OPERATION_NOT_COMMITTED:'))) result.status = 'RECOVERY_REQUIRED';
+  reconcileRetirement(plan, result);
   return result;
 }
 
@@ -1894,6 +1943,7 @@ function isolateStaleLock(plan, paths) {
 
 export function recoverManagedOperation({ home, operationId: requestedId, confirmation }) {
   const plan = loadOperation(home, requestedId);
+  refuseRetired(home, plan.collection_id);
   const paths = operationPaths(plan);
   if (confirmation !== paths.id) fail('confirmation_mismatch', 'recover confirmation must equal operation id');
   const pendingRepair = pendingRepairAttempt(plan, paths);
@@ -1908,6 +1958,7 @@ export function recoverManagedOperation({ home, operationId: requestedId, confir
   const lock = acquireLock(paths, plan);
   let rollbackStarted = false;
   try {
+    refuseRetired(home, plan.collection_id);
     const existingOperation = readPrivateJson(home, paths.operationPath, 'invalid_operation').value;
     validateManagedOperation(existingOperation);
     const lockedPendingRepair = pendingRepairAttempt(plan, paths);
@@ -2194,6 +2245,7 @@ function reconcileCollectionReplacement({ plan, paths, attempt, stageCollection,
 export function repairManagedCollection({
   collectionId, home, confirmation, faultPhase = null, killPhase = null,
 }) {
+  refuseRetired(home, collectionId);
   const plan = loadPlanFromControl(home, collectionId);
   if (plan === null) fail('no_active_generation', `no active ${collectionId} generation exists`);
   const paths = operationPaths(plan);
@@ -2206,6 +2258,7 @@ export function repairManagedCollection({
   let attempt = null;
   const repaired = [];
   try {
+    refuseRetired(home, collectionId);
     const active = loadPlanFromControl(home, collectionId);
     if (active === null || active.plan_hash !== plan.plan_hash || operationId(active) !== paths.id) {
       fail('active_generation_changed', 'active generation changed before repair', 'recovery_required');
@@ -2373,6 +2426,7 @@ export function repairManagedCollection({
 
 export function undoManagedOperation({ home, operationId: requestedId, confirmation }) {
   const plan = loadOperation(home, requestedId);
+  refuseRetired(home, plan.collection_id);
   const active = loadPlanFromControl(home, plan.collection_id);
   if (active === null || active.plan_hash !== plan.plan_hash || confirmation !== requestedId) fail('confirmation_mismatch', 'undo confirmation must equal active operation id');
   const paths = operationPaths(plan);
@@ -2380,6 +2434,7 @@ export function undoManagedOperation({ home, operationId: requestedId, confirmat
   if (before.status !== 'FILESYSTEM_READY') fail('undo_conflict', `undo requires FILESYSTEM_READY: ${before.issues.join(', ')}`);
   const lock = acquireLock(paths, plan);
   try {
+    refuseRetired(home, plan.collection_id);
     writeOperation(paths, plan, OPERATION_STATES.restoring, { mutationOccurred: true });
     const post = join(paths.quarantineOperationRoot, 'post-state/undo');
     for (const root of plan.agent_roots) moveCollectionEntryExclusive({ home: plan.home, source: exposurePath(plan, root), destination: join(post, 'agents', root.agent) });

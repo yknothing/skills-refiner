@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -1461,4 +1462,53 @@ test('source inspection closes references originating from shared resources', (t
   assert.equal(committed.status, 0, committed.stderr);
   attestManagedRevision(source);
   assert.throws(() => inspectManagedSource({ collectionId: 'better-skills', sourceRoot: source, revision: managedRevision(source) }), /reference input/u);
+});
+
+test('retirement requires host policy, private deployment binding and absent projections', (t) => {
+  const { source, fixture: { home, skillsRoot, agentRoots }, plan } = planned(t, 'loopos');
+  const collectionId = 'loopos';
+  const status = () => statusManagedCollection({ home, collectionId });
+  const { operation_id: id } = applyManagedPlan(plan, plan.plan_hash);
+  const policy = JSON.parse(readFileSync(new URL('../references/runtime-policy.json', import.meta.url)));
+  delete policy.collections.loopos;
+  policy.retired_collections = [collectionId];
+  const path = join(skillsRoot, 'skill-hygiene/references/runtime-policy.json');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(policy), { mode: 0o600 });
+  const hash = 'sha256:' + createHash('sha256').update(readFileSync(path)).digest('hex');
+  const active = join(home, '.agents/skill-control/runtime-profile-active.json');
+  const bind = (digest) => writeFileSync(active, JSON.stringify({
+    schema_version: 'skills-refiner.runtime-profile.active.v1', profile_id: 'default',
+    operation_id: 'runtime-profile-111111111111', policy_digest: digest,
+    plan_hash: hash, deployment_digest: hash, managed_block_digest: hash, activated_at: plan.created_at,
+  }), { mode: 0o600 });
+  assert.equal(status().status, 'DRIFTED');
+  bind(hash);
+  assert.ok(status().issues.includes('RETIREMENT_EXPOSURE_CONFLICT'));
+  unlinkSync(path);
+  for (const root of agentRoots) unlinkSync(join(root, 'loopos'));
+  rmSync(plan.target.collection_root, { recursive: true });
+  assert.equal(status().status, 'DRIFTED');
+  writeFileSync(path, JSON.stringify(policy), { mode: 0o600 });
+  bind('sha256:' + '0'.repeat(64));
+  assert.ok(status().issues.includes('RETIREMENT_POLICY_UNCONFIRMED'));
+  const input = { home, collectionId, operationId: id, confirmation: id };
+  for (const action of [
+    () => compileManagedPlan({ home, collectionId, sourceRoot: source, revision: managedRevision(source) }),
+    () => applyManagedPlan(plan, plan.plan_hash), () => repairManagedCollection(input),
+    () => recoverManagedOperation(input), () => undoManagedOperation(input),
+  ]) assert.throws(action, { code: 'collection_retired' });
+  bind(hash);
+  assert.equal(status().status, 'RETIRED');
+  assert.equal(status().operation_id, id);
+  assert.equal(status().runtime_status, 'UNVERIFIED');
+  const alias = join(home, '.pi/agent/skills/alias');
+  mkdirSync(dirname(alias), { recursive: true });
+  symlinkSync(join(skillsRoot, 'loopos/loopos-goal'), alias);
+  assert.equal(status().status, 'DRIFTED');
+  unlinkSync(alias);
+  const receipt = JSON.parse(readFileSync(plan.receipt.path));
+  delete receipt.skills.loopos;
+  writeFileSync(plan.receipt.path, JSON.stringify(receipt));
+  assert.ok(status().issues.includes('SCOPED_RECEIPT_DRIFT'));
 });

@@ -1291,3 +1291,16 @@ test('安装来源与存储仓库同时存在时分别保留，存储修订不�
   assert.match(visible, /upstream\/actual/u);
   assert.doesNotMatch(visible, /private-owner\/storage/u);
 });
+
+test('retired LoopOS remains visible without certifying any active collection', () => {
+  const retired = { collection_id: 'loopos', status: 'RETIRED' };
+  const active = { collection_id: 'prodcraft', status: 'FILESYSTEM_READY' };
+  function filesystem(...managedCollections) {
+    return buildRuntimeTruthMatrix({ managedCollections, runtimeProfileStatus: null, runtimeStatus: null }).adapters.codex.filesystem;
+  }
+  assert.equal(filesystem(retired).result, 'unverified');
+  assert.equal(filesystem(active, retired).result, 'pass');
+  assert.equal(filesystem(active, retired).collections[1].result, 'RETIRED');
+  assert.equal(filesystem(active, { ...retired, status: 'DRIFTED' }).result, 'fail');
+  assert.equal(filesystem(active, { ...retired, collection_id: 'langcraft' }).result, 'fail');
+});

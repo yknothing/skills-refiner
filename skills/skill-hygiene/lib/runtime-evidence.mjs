@@ -657,7 +657,7 @@ function adapterRoots(home, adapter) {
     join(home, '.agents', 'skills'), join(home, '.claude', 'skills'), join(home, '.codex', 'skills')];
 }
 
-function assertLooposRetired(home, discoveryRoots) {
+export function assertLooposRetired(home, discoveryRoots) {
   const roots = new Set([join(home, '.agents', 'skills'), ...discoveryRoots]);
   for (const root of roots) {
     // Do not rely on existsSync: a dangling projection still owns its name.
