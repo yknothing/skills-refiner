@@ -105,17 +105,53 @@ function readSupplement(file) {
     if (pin === undefined) return { scope, path };
     // Pins are local claims. Check their bytes without invoking Git in a
     // supplied directory, changing receipts or trusting the current HEAD.
-    if (scope !== 'project' || typeof pin?.repository_id !== 'string'
+    const collection = scope === 'collection';
+    if ((!collection && scope !== 'project') || typeof pin?.repository_id !== 'string'
         || !/^[\w.-]+\/[\w.-]+$/u.test(pin.repository_id)
-        || typeof pin.source_path !== 'string' || !path.endsWith('/' + pin.source_path)
+        || typeof pin.source_path !== 'string' || (!collection && !path.endsWith('/' + pin.source_path))
+        || (collection && (typeof pin.index_sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(pin.index_sha256)))
         || pin.source_path.split('/').some((part) => !part || part === '.' || part === '..')
         || typeof pin.revision !== 'string' || !/^[a-f0-9]{40}$/u.test(pin.revision)
         || typeof pin.tree_sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(pin.tree_sha256)) {
-      throw new Error('invalid_project_pin');
+      throw new Error(collection ? 'invalid_collection_pin' : 'invalid_project_pin');
     }
     const { repository_id, revision, source_path, tree_sha256 } = pin;
-    return { scope, path, pin: { repository_id, revision, source_path, tree_sha256 } };
+    return { scope, path, pin: { repository_id, revision, source_path, tree_sha256,
+      ...(collection ? { index_sha256: pin.index_sha256 } : {}) } };
   }).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function collectionMismatches(supplement, home) {
+  const groups = new Map();
+  for (const { path, scope, pin } of supplement) {
+    if (scope !== 'collection' || !pin) continue;
+    const root = dirname(path);
+    if (dirname(root) !== join(home, '.agents/skills')) throw new Error('invalid_collection_path');
+    if (!groups.has(root)) groups.set(root, []);
+    groups.get(root).push({ path, pin });
+  }
+  const mismatches = new Set();
+  for (const [root, group] of groups) {
+    try {
+      if (realpathSync(root) !== root) throw new Error('redirected_root');
+      const raw = readBounded(join(root, 'INDEX.json'), 4 * MiB);
+      const index = JSON.parse(raw);
+      const indexSha = digest(raw);
+      const first = group[0].pin;
+      const expected = new Set(group.map(({ path }) => path));
+      if (index.collection_id !== root.split('/').at(-1)
+          || !Array.isArray(index.members) || index.members.length !== group.length
+          || !index.members.every(({ name }) => expected.delete(root + '/' + name))
+          || group.some(({ pin }) => pin.index_sha256 !== indexSha
+            || pin.repository_id !== first.repository_id || pin.revision !== first.revision)
+          || new Set(group.map(({ pin }) => pin.source_path)).size !== group.length) {
+        throw new Error('inconsistent_collection');
+      }
+    } catch {
+      for (const { path } of group) mismatches.add(path);
+    }
+  }
+  return mismatches;
 }
 
 // Preserve stale claims, including missing keys, separately from observed bytes.
@@ -232,6 +268,7 @@ export function governanceSnapshot({ doc, scan, home, selectionFile, catalogFile
   const items = [];
   const gaps = [];
   const supplement = readSupplement(supplementFile);
+  const mismatches = collectionMismatches(supplement, home);
   const pins = new Map(supplement.filter((s) => s.pin).map((s) => [s.path, s.pin]));
   const paths = new Set(scan.entries.map((e) => e.entry_path));
   const extra = [];
@@ -275,7 +312,8 @@ export function governanceSnapshot({ doc, scan, home, selectionFile, catalogFile
     const pin = pins.get(path);
     if (pin) {
       const state = !item.tree_sha256 ? 'unobserved'
-        : item.tree_sha256 === pin.tree_sha256 ? 'matched' : 'mismatch';
+        : !mismatches.has(path) && (!pin.index_sha256 || target === path)
+          && item.tree_sha256 === pin.tree_sha256 ? 'matched' : 'mismatch';
       item.local_pin = { ...pin, state };
     }
     items.push(item);

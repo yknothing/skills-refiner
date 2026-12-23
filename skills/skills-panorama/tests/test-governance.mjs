@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -181,4 +182,38 @@ test('private selection inputs use inventory evidence without reading supplied s
   assert.equal(audit().review, 0);
   writeFileSync(join(dir, 'helper.js'), 'changed');
   assert.equal(audit().results[0].state, 'content_drift');
+});
+
+test('local collection pins require a complete physical set and the unchanged managed index', (t) => {
+  const { home, scan, doc } = fixture(t);
+  const root = join(home, '.agents/skills/bundle');
+  const path = join(root, 'gateway');
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'SKILL.md'), '---\nname: gateway\ndescription: sample\n---\n');
+  const index = JSON.stringify({ collection_id: 'bundle', members: [{ name: 'gateway' }] });
+  writeFileSync(join(root, 'INDEX.json'), index);
+  const supplementFile = join(home, 'supplement.json');
+  const run = () => governanceSnapshot({ doc, scan, home, supplementFile });
+  const save = (pin) => writeFileSync(supplementFile, JSON.stringify([{ scope: 'collection', path, pin }]));
+  save();
+  const pin = { repository_id: 'org/repo', revision: 'c'.repeat(40), source_path: 'skills/router',
+    index_sha256: createHash('sha256').update(index).digest('hex'),
+    tree_sha256: run().items.find((x) => x.path === path).tree_sha256 };
+  save(pin);
+  assert.equal(run().items.find((x) => x.path === path).local_pin.state, 'matched');
+  assert.equal(run().items.find((x) => x.path === path).revision, null);
+  const partial = JSON.stringify({ collection_id: 'bundle', members: [{ name: 'gateway' }, { name: 'missing' }] });
+  writeFileSync(join(root, 'INDEX.json'), partial);
+  save({ ...pin, index_sha256: createHash('sha256').update(partial).digest('hex') });
+  assert.equal(run().mismatched_pins, 1);
+  save(pin);
+  writeFileSync(join(root, 'INDEX.json'), index + ' ');
+  assert.equal(run().mismatched_pins, 1);
+  writeFileSync(join(root, 'INDEX.json'), index);
+  writeFileSync(join(path, 'helper.js'), 'edit');
+  assert.equal(run().mismatched_pins, 1);
+  save({ ...pin, source_path: '../escape' });
+  assert.throws(run);
+  save({ ...pin, index_sha256: undefined });
+  assert.throws(run);
 });
