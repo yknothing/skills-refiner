@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { compareInventory, governanceSnapshot } from '../lib/panorama-governance.mjs';
+import { auditSelections, compareInventory, governanceSnapshot } from '../lib/panorama-governance.mjs';
 import { parseArgv } from '../lib/panorama-cli.mjs';
 
 function fixture(t) {
@@ -140,4 +140,45 @@ test('a project pin binds bytes only and never replaces the observed origin', (t
   assert.equal(run().mismatched_pins, 1);
   save({ ...pin, source_path: '../project' });
   assert.throws(run, /invalid_project_pin/);
+});
+
+test('selection policy checks native path, host, name and bundle independently', () => {
+  const pin = { agent: 'a', name: 'demo', target: '/one', tree_sha256: 'a'.repeat(64) };
+  const item = { ...pin, path: '/link' };
+  const alternate = { ...item, path: '/two', target: '/two' };
+  const items = [item, alternate, { ...item, path: '/one' }];
+  const row = { agent: 'a', name: 'demo', path: '/link' };
+  const status = (...rows) => auditSelections(items, [pin], rows).results[0].state;
+  assert.equal(status(row, { ...row, path: '/one' }), 'catalog_match');
+  assert.equal(status({ ...row, agent: 'b' }), 'unobserved');
+  assert.equal(status({ ...row, path: '/two' }), 'different_target');
+  assert.equal(status(row, { ...row, path: '/two' }), 'ambiguous');
+  assert.equal(status(row, { ...row, path: null }), 'unresolved');
+  assert.equal(status({ ...row, path: '/missing' }), 'unresolved');
+  assert.equal(auditSelections([{ ...item, name: 'other' }], [pin], [row]).review, 1);
+  assert.equal(auditSelections([{ ...item, tree_sha256: 'b'.repeat(64) }], [pin], [row]).results[0].state, 'content_drift');
+  const b = { ...row, agent: 'b', path: '/two' };
+  assert.equal(auditSelections(items, [pin, { ...pin, agent: 'b', target: '/two' }], [row, b]).review, 0);
+  assert.equal(auditSelections(items, [pin], [row, b, b]).unpinned.length, 1);
+  assert.throws(() => auditSelections(items, [pin, pin]));
+  assert.throws(() => auditSelections(items, [{ ...pin, target: '/one/../two' }]));
+  assert.throws(() => auditSelections(items, [{ ...pin, tree_sha256: '' }]));
+});
+
+test('private selection inputs use inventory evidence without reading supplied skill paths', (t) => {
+  const { home, entry, dir, snapshot, doc, scan } = fixture(t);
+  const selectionFile = join(home, 'policy.json');
+  const catalogFile = join(home, 'observations.json');
+  const rule = { agent: 'cli', name: 'demo', target: dir, tree_sha256: snapshot().items[0].tree_sha256 };
+  writeFileSync(selectionFile, JSON.stringify([rule]));
+  writeFileSync(catalogFile, JSON.stringify([{ agent: 'cli', name: 'demo', path: entry }]));
+  const args = ['--selection-policy', selectionFile, '--observed-catalog', catalogFile];
+  const opts = parseArgv(args);
+  assert.ok(opts.governance && opts.stdoutOnly);
+  assert.throws(() => parseArgv([...args, '--share']));
+  assert.throws(() => parseArgv(args.slice(2)));
+  const audit = () => governanceSnapshot({ doc, scan, home, ...opts }).selection_audit;
+  assert.equal(audit().review, 0);
+  writeFileSync(join(dir, 'helper.js'), 'changed');
+  assert.equal(audit().results[0].state, 'content_drift');
 });

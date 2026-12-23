@@ -50,6 +50,8 @@ function printHelp() {
   --no-skip-provenance-tree  关闭上述加速
   --governance      核对所有已发现入口和技能目录的文件摘要
   --baseline <file> 与保留的全景 JSON 基线比较，自动启用 --governance
+  --selection-policy <file> 按 Agent、名称、物理路径和目录摘要核对本地选择
+  --observed-catalog <file> 配合选择策略读取独立采集的宿主目录
   --supplement <file>  只读补充项目、插件和系统技能目录的明确清单
   --magpie-library <file>  只读对照 Magpie 的 library.json，自动启用 --governance
   --hygiene-root <path>  显式指定 skill-hygiene 根目录
@@ -111,10 +113,13 @@ export function parseArgv(argv) {
       case '--governance':
         options.governance = true;
         break;
+      case '--selection-policy':
+      case '--observed-catalog':
       case '--baseline':
       case '--supplement':
       case '--magpie-library': {
-        const key = token === '--baseline' ? 'baseline' : token === '--supplement' ? 'supplementFile' : 'library';
+        const key = token === '--selection-policy' ? 'selectionFile' : token === '--observed-catalog' ? 'catalogFile'
+          : token === '--baseline' ? 'baseline' : token === '--supplement' ? 'supplementFile' : 'library';
         if (!argv[index + 1] || argv[index + 1].startsWith('-') || options[key]) throw new Error('需要唯一的文件路径');
         options[key] = resolve(argv[++index]);
         options.governance = true;
@@ -133,7 +138,8 @@ export function parseArgv(argv) {
   if (options.governance) {
     if (options.agents && options.agents !== 'all') throw new Error('全局治理需要 --agents all');
     if (options.share || options.copyCwd) throw new Error('治理明细仅支持私有输出');
-    if (options.baseline) options.stdoutOnly = true;
+    if (options.catalogFile && !options.selectionFile) throw new Error('宿主目录需要配套选择策略');
+    if (options.baseline || options.selectionFile) options.stdoutOnly = true;
     options.agents = 'all';
     options.skipProvenanceTree = false;
   }
@@ -273,6 +279,7 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
     if (options.governance) {
       doc.governance = governanceSnapshot({
         doc, scan: collected.scan, home, library: options.library, baseline: options.baseline,
+        selectionFile: options.selectionFile, catalogFile: options.catalogFile,
         receiptCheck: !options.skipProvenanceTree, supplementFile: options.supplementFile,
       });
     }
@@ -310,7 +317,7 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
       process.stderr.write('[DEGRADED] 治理证据不完整或基线范围不同。\n');
       return EXIT_CODES.collectorFailed;
     }
-    if (comparison?.status === 'changed' || doc.governance.mismatched_pins) return 4;
+    if (comparison?.status === 'changed' || doc.governance.mismatched_pins || doc.governance.selection_audit?.review) return 4;
   }
   if (collected.collectorStatus !== 'COMPLETE') {
     process.stderr.write(`[DEGRADED] 收集器不完整: ${collected.degradedReasons.join(', ')}\n`);

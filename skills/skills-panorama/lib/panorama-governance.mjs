@@ -174,7 +174,52 @@ export function compareInventory(previous, current) {
     status: !comparable ? 'incomplete' : changes.length || selectionChanged || receiptChanged ? 'changed' : 'unchanged' };
 }
 
-export function governanceSnapshot({ doc, scan, home, library = null, baseline = null, supplementFile = null, receiptCheck = false }) {
+// Only join supplied observations to the current inventory. Policy inputs
+// cannot extend scan scope or turn an intent into a runtime observation.
+export function auditSelections(items, policy, catalog = []) {
+  if (!Array.isArray(policy) || !policy.length || !Array.isArray(catalog)) throw new Error('invalid_selection_input');
+  const paths = new Map(items.map((item) => [item.path, item]));
+  if (paths.size !== items.length) throw new Error('ambiguous_inventory_path');
+  const key = ({ agent, name }) => {
+    if (![agent, name].every((s) => typeof s === 'string' && /^[\w.:-]{1,200}$/u.test(s))) {
+      throw new Error('invalid_selection_key');
+    }
+    return JSON.stringify([agent, name]);
+  };
+  const validPath = (p) => typeof p === 'string' && p.startsWith('/') && resolve(p) === p && !p.includes('\0');
+  const groups = new Map();
+  for (const row of catalog) {
+    const id = key(row);
+    if (row.path !== null && !validPath(row.path)) throw new Error('invalid_catalog_path');
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(row.path);
+  }
+  const seen = new Set();
+  const results = policy.map((rule) => {
+    const id = key(rule);
+    const { agent, name, target, tree_sha256: sha } = rule;
+    if (seen.has(id) || !validPath(target) || typeof sha !== 'string' || !/^[a-f0-9]{64}$/u.test(sha)) {
+      throw new Error('invalid_selection_pin');
+    }
+    seen.add(id);
+    const rows = groups.get(id) ?? [];
+    const observed = rows.map((path) => paths.get(path));
+    const targets = new Set(observed.map((x) => x?.target).filter(Boolean));
+    let state;
+    if (!rows.length) state = 'unobserved';
+    else if (targets.size > 1) state = 'ambiguous';
+    else if (observed.some((x) => x?.name !== name || !x.target || !x.tree_sha256)) state = 'unresolved';
+    else if (!targets.has(target)) state = 'different_target';
+    else if (observed.some((x) => x.tree_sha256 !== sha)) state = 'content_drift';
+    else state = 'catalog_match';
+    return { agent, name, target, tree_sha256: sha, state, observed_paths: rows };
+  });
+  const unpinned = [...groups].filter(([id, rows]) => !seen.has(id) && rows.length > 1)
+    .map(([id, rows]) => ({ key: JSON.parse(id), observed_paths: rows }));
+  return { results, unpinned, review: results.filter((x) => x.state !== 'catalog_match').length + unpinned.length };
+}
+
+export function governanceSnapshot({ doc, scan, home, selectionFile, catalogFile, library = null, baseline = null, supplementFile = null, receiptCheck = false }) {
   if (scan.metadata?.scope === 'nested-projections-only') throw new Error('partial_scan');
   const observed = new Map();
   for (const entry of doc.entries) {
@@ -248,6 +293,10 @@ export function governanceSnapshot({ doc, scan, home, library = null, baseline =
     unknown_origin: items.filter((item) => item.target && !item.source && item.local_pin?.state !== 'matched').length,
     broken: items.filter((item) => item.kind === 'broken_symlink').length,
   };
+  if (selectionFile) {
+    result.selection_audit = auditSelections(items, JSON.parse(readBounded(selectionFile, 4 * MiB)),
+      catalogFile ? JSON.parse(readBounded(catalogFile, 8 * MiB)) : []);
+  }
   if (baseline) {
     const prior = JSON.parse(readBounded(baseline, 64 * MiB));
     if (!prior?.generation_id || typeof prior.generation_id !== 'string') throw new Error('invalid_baseline_id');

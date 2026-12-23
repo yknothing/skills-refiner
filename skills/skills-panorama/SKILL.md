@@ -174,3 +174,9 @@ project、system 或 collection。只传实际技能目录，不传项目根或�
 | `skill-debug` | 探针/观测补充（非 V1 必需） |
 
 字段对照全文：[references/field-glossary.md](references/field-glossary.md)
+
+## 同名技能选择核验
+
+给 `--selection-policy` 传入私有 JSON 数组，每项包含 `agent`、`name`、物理目录绝对路径 `target` 和核准的 `tree_sha256`。同一宿主和名称只允许一条规则。对不同宿主、项目或运行模式使用独立标识。按已验证的工作流选择版本，保留其他副本。禁止根据名称、版本排序或缓存路径推断生效版本。
+
+用 `--observed-catalog` 传入本次独立采集的宿主目录数组，每项包含 `agent`、`name`、技能目录绝对路径 `path`。只有命令名时填 null。输出仅到标准输出。查看 `governance.selection_audit`。同目标别名可合并，多个物理目标、缺失证据、目标改变、内容变化或未登记重复条目都需复核。完整扫描下有待复核项返回 4。目录匹配仅说明所给目录与当前文件吻合，无法证明采集时间、正文加载或任务执行。
