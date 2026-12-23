@@ -75,6 +75,12 @@ project、system 或 collection。只传实际技能目录，不传项目根或�
 更换范围时需要重新审阅。各目录摘要包含脚本、资源、权限和附带依赖，排除根 .git
 及 .DS_Store。子链接、特殊文件或超出限额时报告缺口，不能把摘要当作可信上游证明。
 
+对 project 可在清单条目中增加可选对象 `pin`。先独立核验本地提交的完整文件列表、
+每个文件的字节与可执行位，并查明额外文件。仅在一致时记录 `repository_id`
+（owner/repo）、`revision`（完整 Git SHA-1）、`source_path`（仓库内目录）及
+`tree_sha256`（本工具的目录摘要）。本地匹配只证明内容与指定基线相符，不能认证上游。
+内容不符时保留旧值并报告 mismatch，完整扫描返回 4。不得用当前 HEAD 自动刷新基线。
+
 ## 固定页面 / Canvas 模板
 
 生成或更新全景页面时，使用 [templates/report.html](templates/report.html) 与

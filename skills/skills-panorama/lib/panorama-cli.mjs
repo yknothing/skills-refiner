@@ -310,7 +310,7 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
       process.stderr.write('[DEGRADED] 治理证据不完整或基线范围不同。\n');
       return EXIT_CODES.collectorFailed;
     }
-    if (comparison?.status === 'changed') return 4;
+    if (comparison?.status === 'changed' || doc.governance.mismatched_pins) return 4;
   }
   if (collected.collectorStatus !== 'COMPLETE') {
     process.stderr.write(`[DEGRADED] 收集器不完整: ${collected.degradedReasons.join(', ')}\n`);

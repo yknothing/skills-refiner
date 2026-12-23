@@ -116,3 +116,28 @@ test('explicit plugin files and stale receipts stay separate from global source 
   writeFileSync(supplementFile, '[{"scope":"plugin","path":"../escape"}]');
   assert.throws(run, /invalid_supplement/);
 });
+
+test('a project pin binds bytes only and never replaces the observed origin', (t) => {
+  const { home, doc, scan } = fixture(t);
+  const path = join(home, 'project');
+  mkdirSync(path);
+  writeFileSync(join(path, 'SKILL.md'), 'original');
+  const supplementFile = join(home, 'supplement.json');
+  const run = () => governanceSnapshot({ doc, scan, home, supplementFile });
+  const save = (pin) => writeFileSync(supplementFile, JSON.stringify([{ scope: 'project', path, pin }]));
+  save();
+  const first = run();
+  const pin = { repository_id: 'org/repo', revision: '1'.repeat(40), source_path: 'project',
+    tree_sha256: first.items.find((x) => x.path === path).tree_sha256 };
+  save(pin);
+  const current = run();
+  assert.equal(compareInventory(first, current).status, 'changed');
+  assert.equal(current.matched_pins, 1);
+  const item = current.items.find((x) => x.path === path);
+  assert.equal(item.revision, null);
+  assert.equal(item.source, null);
+  writeFileSync(join(path, 'helper'), 'extra');
+  assert.equal(run().mismatched_pins, 1);
+  save({ ...pin, source_path: '../project' });
+  assert.throws(run, /invalid_project_pin/);
+});

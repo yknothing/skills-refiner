@@ -98,7 +98,24 @@ function readSupplement(file) {
     !['plugin', 'project', 'collection', 'system'].includes(entry?.scope)
     || typeof entry.path !== 'string' || resolve(entry.path) !== entry.path || entry.path === '/'
     || /[\u0000-\u001f]/u.test(entry.path))) throw new Error('invalid_supplement');
-  return data.map(({ scope, path }) => ({ scope, path })).sort((a, b) => a.path.localeCompare(b.path));
+  const seen = new Set();
+  return data.map(({ scope, path, pin }) => {
+    if (seen.has(path)) throw new Error('duplicate_supplement');
+    seen.add(path);
+    if (pin === undefined) return { scope, path };
+    // Pins are local claims. Check their bytes without invoking Git in a
+    // supplied directory, changing receipts or trusting the current HEAD.
+    if (scope !== 'project' || typeof pin?.repository_id !== 'string'
+        || !/^[\w.-]+\/[\w.-]+$/u.test(pin.repository_id)
+        || typeof pin.source_path !== 'string' || !path.endsWith('/' + pin.source_path)
+        || pin.source_path.split('/').some((part) => !part || part === '.' || part === '..')
+        || typeof pin.revision !== 'string' || !/^[a-f0-9]{40}$/u.test(pin.revision)
+        || typeof pin.tree_sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(pin.tree_sha256)) {
+      throw new Error('invalid_project_pin');
+    }
+    const { repository_id, revision, source_path, tree_sha256 } = pin;
+    return { scope, path, pin: { repository_id, revision, source_path, tree_sha256 } };
+  }).sort((a, b) => a.path.localeCompare(b.path));
 }
 
 // Preserve stale claims, including missing keys, separately from observed bytes.
@@ -143,7 +160,8 @@ export function compareInventory(previous, current) {
     const fields = before ? [...new Set([...Object.keys(before), ...Object.keys(item)])].filter((k) => JSON.stringify(before[k]) !== JSON.stringify(item[k])) : ['added'];
     if (fields.length) changes.push({ path: item.path, fields, before: before ?? null, after: item });
   }
-  const sameScope = JSON.stringify(previous.supplement) === JSON.stringify(current.supplement)
+  const scopeKey = (entries) => JSON.stringify(entries?.map(({ scope, path }) => [scope, path]));
+  const sameScope = scopeKey(previous.supplement) === scopeKey(current.supplement)
     && JSON.stringify(previous.roots) === JSON.stringify(current.roots)
     && previous.library === current.library && previous.receipt_check === current.receipt_check;
   const comparable = sameScope && previous.complete === true && current.complete;
@@ -169,6 +187,7 @@ export function governanceSnapshot({ doc, scan, home, library = null, baseline =
   const items = [];
   const gaps = [];
   const supplement = readSupplement(supplementFile);
+  const pins = new Map(supplement.filter((s) => s.pin).map((s) => [s.path, s.pin]));
   const paths = new Set(scan.entries.map((e) => e.entry_path));
   const extra = [];
   for (const { path, scope } of supplement) {
@@ -193,7 +212,7 @@ export function governanceSnapshot({ doc, scan, home, library = null, baseline =
     // A cache coordinate identifies local packaging only. A directory
     // labelled with a version or commit does not authenticate the publisher.
     if (e.entry_kind === 'plugin' && path.startsWith(home + '/')) {
-      const cache = /^\.[\w-]+\/plugins\/cache\/([\w.-]+)\/([\w.-]+)\/([\w.+-]+)\/skills\//u.exec(path.slice(home.length + 1));
+      const cache = /^\.[\w-]+\/plugins\/cache\/([\w.-]+)\/([\w.-]+)\/([\w.+-]+)\//u.exec(path.slice(home.length + 1));
       if (cache) item.cache = { marketplace: cache[1], plugin: cache[2], label: cache[3] };
     }
     try {
@@ -208,6 +227,12 @@ export function governanceSnapshot({ doc, scan, home, library = null, baseline =
     } catch (error) {
       gaps.push({ path, reason: error.code ?? error.message });
     }
+    const pin = pins.get(path);
+    if (pin) {
+      const state = !item.tree_sha256 ? 'unobserved'
+        : item.tree_sha256 === pin.tree_sha256 ? 'matched' : 'mismatch';
+      item.local_pin = { ...pin, state };
+    }
     items.push(item);
   }
   items.sort((a, b) => a.path.localeCompare(b.path));
@@ -217,8 +242,10 @@ export function governanceSnapshot({ doc, scan, home, library = null, baseline =
     schema_version: schema, roots: Object.keys(scan.topology).sort(), library, receipt_check: receiptCheck,
     complete: doc.collectors.status === 'COMPLETE' && !gaps.length && items.length > 0,
     items, gaps, selections, receipt, supplement, physical_trees: physical.size,
+    matched_pins: items.filter((item) => item.local_pin?.state === 'matched').length,
+    mismatched_pins: items.filter((item) => item.local_pin?.state === 'mismatch').length,
     cache_coordinates: items.filter((item) => item.cache).length,
-    unknown_origin: items.filter((item) => item.target && !item.source).length,
+    unknown_origin: items.filter((item) => item.target && !item.source && item.local_pin?.state !== 'matched').length,
     broken: items.filter((item) => item.kind === 'broken_symlink').length,
   };
   if (baseline) {

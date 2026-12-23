@@ -152,10 +152,11 @@ function renderGovernance(g) {
     ['有记录但没有同路径入口', g.receipt?.records.filter((r) => r.state === 'no_direct_entry').length ?? '未提供'],
     ['安装记录变化', change ? (change.receipt_changed ? '有变化' : '未见变化') : '未比较'],
     ['额外核对目录', g.supplement.length], ['插件缓存版本标识', g.cache_coordinates],
+    ['本地版本匹配', g.matched_pins], ['本地版本不匹配', g.mismatched_pins],
     ['Magpie 分发选择', g.library ? g.selections.length : '未提供'],
     ['Magpie 选择变化', change && g.library ? (change.selection_changed ? '有变化' : '未见变化') : '未比较'],
   ]) + '<p>目录摘要用于发现文件变化。来源声明、分发选择与实际加载分别核对。</p>'
-    + [['入口变化', change?.changes], ['未核实目录', g.gaps], ['Magpie 期望与实测', g.selections],
+    + [['入口变化', change?.changes], ['本地版本不匹配', g.items.filter((item) => item.local_pin?.state === 'mismatch')], ['未核实目录', g.gaps], ['Magpie 期望与实测', g.selections],
       ['安装记录及内容绑定', g.receipt?.records], ['逐入口版本及摘要', g.items]].filter(([, rows]) => rows?.length)
       .map(([label, rows]) => '<details class="evidence"><summary>' + label + '（' + rows.length
         + '）</summary><pre>' + html(json(rows)) + '</pre></details>').join('') + '</section>';
