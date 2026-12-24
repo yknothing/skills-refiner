@@ -24,9 +24,14 @@ import {
 } from './git-source-attestation.mjs';
 import { observeUpstreamVersion, upstreamVersionEvidence } from './upstream-version.mjs';
 import {
-  buildManagedPlan, MANAGED_COLLECTION_SCHEMAS, validateManagedIndex,
+  buildManagedPlan, DIRECT_MEMBERS, DIRECT_ROOTS, MANAGED_COLLECTION_SCHEMAS, validateManagedIndex,
   validateManagedOperation, validateManagedPlan,
 } from './managed-collection-contract.mjs';
+
+import {
+  bindRoutes, moveRoutes, outsideRoutes, prepareRoutes, routeIssues, routePosition, routeStage,
+  sealLog, verifyRoutes,
+} from './route-transaction.mjs';
 
 const OPERATION_STATES = Object.freeze({
   planned: 'PLANNED', prepared: 'PREPARED', applying: 'APPLYING', committed: 'COMMITTED',
@@ -177,6 +182,8 @@ function controllerIdentity(home) {
   const files = [
     import.meta.url,
     new URL('./collection-specs.mjs', import.meta.url),
+    new URL('./route-transaction.mjs', import.meta.url),
+    new URL('./route-rehearsal.mjs', import.meta.url),
     new URL('./runtime-profile.mjs', import.meta.url),
     new URL('./runtime-evidence.mjs', import.meta.url),
     new URL('./cleanup-contract.mjs', import.meta.url),
@@ -531,8 +538,7 @@ function projectionRoots(home, skillsRoot) {
 }
 
 // A filesystem prerequisite only. A successful native load still needs separate evidence.
-export const DIRECT_MEMBERS = Object.freeze(['bs-prose-master', 'bs-windows-health-audit', 'bs-goal-loop']);
-export const DIRECT_ROOTS = Object.freeze(['.claude/skills', '.gemini/skills']);
+export { DIRECT_MEMBERS, DIRECT_ROOTS };
 
 export function upgradeRoutes(active, members) {
   const prior = new Map(active.source.members.map((m) => [m.name, m.tree_digest]));
@@ -822,7 +828,7 @@ function refuseRetired(home, collectionId) {
   }
 }
 
-export function compileManagedPlan({ collectionId, home, sourceRoot, revision, now = new Date().toISOString() }) {
+export function compileManagedPlan({ collectionId, home, sourceRoot, revision, routeManifest, now = new Date().toISOString() }) {
   refuseRetired(home, collectionId);
   const spec = collectionSpec(collectionId);
   const source = inspectManagedSource({ collectionId, sourceRoot, revision });
@@ -830,7 +836,8 @@ export function compileManagedPlan({ collectionId, home, sourceRoot, revision, n
   if (collectionId === 'better-skills' && activePlan?.source.members.length > source.members.length) {
     fail('registry_profile_reduction', 'use the reviewed undo flow to restore a smaller generation');
   }
-  assertUpgradeRoutes(activePlan, source);
+  const routeSwitch = routeManifest ? bindRoutes(activePlan, source, routeManifest, readPrivateJson) : null;
+  if (!routeSwitch) assertUpgradeRoutes(activePlan, source);
   const predecessor = activePlan === null
     ? null
     : observeManagedPredecessor({ plan: activePlan, home, candidate: source });
@@ -843,9 +850,11 @@ export function compileManagedPlan({ collectionId, home, sourceRoot, revision, n
   const globalProjection = spec.exposure.type === 'gateway' && spec.exposure.name !== collectionId
     ? join(home, '.agents/skills', spec.exposure.name) : null;
   return buildManagedPlan({
+    ...(routeSwitch && { schema_version: MANAGED_COLLECTION_SCHEMAS.routedPlan, route_switch: routeSwitch }),
     collection_id: collectionId, home, source, receipt: installed.receipt,
     legacy: installed.legacy.map((entry) => ({ ...entry, disposition: 'replaced', successor: entry.name })),
-    projections: installed.projections, preserved_collisions: installed.name_collisions, predecessor,
+    projections: installed.projections, predecessor,
+    preserved_collisions: outsideRoutes({ home, route_switch: routeSwitch }, installed.name_collisions),
     target: {
       collection_root: join(home, '.agents/skills', collectionId),
       exposure: {
@@ -887,11 +896,12 @@ function operationPaths(plan, id = operationId(plan)) {
   };
 }
 
-function writeOperation(paths, plan, state, { mutationOccurred = false, errorCode = null } = {}) {
+function writeOperation(paths, plan, state, { mutationOccurred = false, errorCode = null, journal = null } = {}) {
   const record = {
     schema_version: MANAGED_COLLECTION_SCHEMAS.operation, collection_id: plan.collection_id,
     operation_id: paths.id, plan_hash: plan.plan_hash, state, updated_at: new Date().toISOString(),
     mutation_occurred: mutationOccurred, error_code: errorCode,
+    ...(journal && { route_log: sealLog(plan, journal) }),
   };
   validateManagedOperation(record);
   const bytes = jsonBytes(record);
@@ -1130,19 +1140,32 @@ function pendingRepairAttempt(plan, paths) {
   return inspectRepairLedger(plan, paths).pending;
 }
 
-function acquireLock(paths, plan) {
+function acquireLock(paths, plan, resume = false) {
   assertSafeManagedPath(plan.home, paths.lockPath);
   mkdirSync(dirname(paths.lockPath), { recursive: true, mode: 0o700 });
-  const bytes = Buffer.from(`${JSON.stringify({ operation_id: paths.id, plan_hash: plan.plan_hash, pid: process.pid })}\n`);
+  const bytes = Buffer.from(`${JSON.stringify({ operation_id: paths.id, plan_hash: plan.plan_hash, pid: process.pid, ...(plan.route_switch && { route_plan: plan }) })}\n`);
   const auditRoot = join(plan.home, '.agents/skill-control/lock-audit');
   assertSafeManagedPath(plan.home, join(auditRoot, 'entry'));
   mkdirSync(auditRoot, { recursive: true, mode: 0o700 });
   let created = false;
+  let stale;
+  if (resume && lstatExists(paths.lockPath)) {
+    stale = readPrivateJson(plan.home, paths.lockPath, 'invalid_stale_lock');
+    const owner = stale.value;
+    if (owner.operation_id !== paths.id || owner.plan_hash !== plan.plan_hash || processIsAlive(owner.pid)
+        || canonicalJson(owner.route_plan ?? null) !== canonicalJson(plan)) {
+      fail('live_or_foreign_lock', 'collection lock is live or foreign', 'recovery_required');
+    }
+  }
   try {
-    const creation = createCollectionFileExclusive({ home: plan.home, path: paths.lockPath, targetDigest: sha256(bytes), bytes });
+    // Take over an abandoned route transaction without an unlocked interval.
+    const options = { home: plan.home, path: paths.lockPath, targetDigest: sha256(bytes), bytes };
+    const creation = stale ? replaceCollectionFileCas({ ...options, expectedDigest: stale.digest })
+      : createCollectionFileExclusive(options);
     created = true;
     const identity = inspectCollectionEntry({ home: plan.home, path: paths.lockPath });
-    if (identity.device !== creation.device || identity.inode !== creation.inode) {
+    if (stale ? readPrivateSnapshot(plan.home, paths.lockPath, 'invalid_lock').digest !== sha256(bytes)
+      : identity.device !== creation.device || identity.inode !== creation.inode) {
       fail('mutation_lock_identity_changed', 'collection lock changed immediately after exclusive creation', 'recovery_required');
     }
     return {
@@ -1253,7 +1276,8 @@ function verifyInstalledAgainstPlan(plan) {
   if (plan.predecessor !== null) {
     const active = loadPlanFromControl(plan.home, plan.collection_id);
     if (active === null || active.plan_hash !== plan.predecessor.plan_hash || operationId(active) !== plan.predecessor.operation_id) fail('predecessor_drift', 'active generation changed after planning');
-    assertUpgradeRoutes(active, plan.source);
+    if (plan.route_switch) verifyRoutes(active, plan);
+    else assertUpgradeRoutes(active, plan.source);
     if (canonicalJson(observeManagedPredecessor({
       plan: active,
       home: plan.home,
@@ -1265,7 +1289,7 @@ function verifyInstalledAgainstPlan(plan) {
     receipt: installed.receipt,
     legacy: installed.legacy.map((entry) => ({ ...entry, disposition: 'replaced', successor: entry.name })),
     projections: installed.projections,
-    preserved_collisions: installed.name_collisions,
+    preserved_collisions: outsideRoutes(plan, installed.name_collisions),
     agent_roots: plan.predecessor === null ? installed.agent_roots : plan.agent_roots,
   };
   const planned = {
@@ -1678,6 +1702,130 @@ function injectFault(phase, requested, killRequested) {
   if (requested === phase) fail('injected_fault', `injected fault at ${phase}`, 'recovery_required');
 }
 
+// Only two control generations may be observed during a routed switch.
+// Preserve unrelated catalog entries. Compare all three records before changing any.
+function routeControls(plan, paths, log) {
+  const stamp = log.activated_at;
+  const old = plan.predecessor;
+  const active = { schema_version: 'skills-refiner.collection.active.v2', collection_id: plan.collection_id,
+    operation_id: paths.id, plan_hash: plan.plan_hash, activated_at: stamp };
+  const catalog = catalogEntryForPlan(plan, paths, {
+    firstActivatedAt: old.catalog_entry.lifecycle.first_activated_at, currentActivatedAt: stamp,
+  });
+  const snapshots = [paths.activePath, paths.catalogPath, paths.catalogViewPath].map((path, i) => {
+    const input = readPrivateJson(plan.home, path, 'route_control_invalid');
+    const entry = i ? input.value.collections?.[plan.collection_id] : input.value;
+    const previous = i ? old.catalog_entry : old.active_record;
+    const next = i ? catalog : active;
+    const prior = entry && canonicalJson(entry) === canonicalJson(previous);
+    if (!prior && (!entry || canonicalJson(entry) !== canonicalJson(next))) {
+      fail('route_control_conflict', 'foreign control generation', 'recovery_required');
+    }
+    return { path, input, prior, previous, next };
+  });
+  const catalogs = snapshots.slice(1);
+  const unrelated = ({ updated_at, collections, ...metadata }) => {
+    const other = { ...collections };
+    delete other[plan.collection_id];
+    return canonicalJson([metadata, other]);
+  };
+  if (unrelated(catalogs[0].input.value) !== unrelated(catalogs[1].input.value)) {
+    fail('route_control_conflict', 'catalogs differ outside this transaction', 'recovery_required');
+  }
+  // If interrupted between catalogs, reuse the timestamp already on the restored side.
+  const restoredAt = catalogs.find((s) => s.prior)?.input.value.updated_at ?? new Date().toISOString();
+  return (forward, interrupt) => {
+    for (const [i, { path, input, prior, previous, next }] of snapshots.entries()) {
+      if (prior === forward) {
+        const entry = forward ? next : previous;
+        const bytes = jsonBytes(i ? { ...input.value, updated_at: forward ? stamp : restoredAt,
+          collections: { ...input.value.collections, [plan.collection_id]: entry } } : entry);
+        replaceCollectionFileCas({ home: plan.home, path, expectedDigest: input.digest, targetDigest: sha256(bytes), bytes });
+      }
+      interrupt(log.direction + '_control_' + (i + 1));
+    }
+  };
+}
+
+function removeEmptyRouteStage(plan, paths) {
+  // A crash inside artifact creation may leave files. Never delete an unverified tree.
+  assertSafeManagedPath(plan.home, join(paths.stageRoot, 'artifact-repo'));
+  try { rmdirSync(paths.stageRoot); } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY'].includes(error.code)) throw error;
+  }
+}
+
+function routeOperation(plan, paths) {
+  const record = readPrivateJson(plan.home, paths.operationPath, 'invalid_operation').value;
+  validateManagedOperation(record);
+  if (record.plan_hash !== plan.plan_hash || record.operation_id !== paths.id
+      || record.collection_id !== plan.collection_id) fail('invalid_operation', 'operation differs from plan');
+  return record;
+}
+
+function reverseRoutes(plan, paths, undo, interrupt = () => {}) {
+  const record = routeOperation(plan, paths);
+  const log = record.route_log;
+  if (!log) {
+    if (record.mutation_occurred || ![OPERATION_STATES.planned, OPERATION_STATES.prepared].includes(record.state)) {
+      fail('missing_route_log', 'refusing recovery without a route log', 'recovery_required');
+    }
+    writeOperation(paths, plan, OPERATION_STATES.rolledBack);
+    return;
+  }
+  const position = routePosition(plan, paths, log);
+  if (undo && (record.state !== OPERATION_STATES.committed || position !== log.ids.length)) {
+    fail('undo_conflict', 'expected a fully committed route switch');
+  }
+  const controls = routeControls(plan, paths, log);
+  log.cursor = position;
+  log.direction = undo || log.direction === 'undo' ? 'undo' : 'rollback';
+  const restoring = log.direction === 'undo';
+  const save = () => writeOperation(paths, plan, restoring ? OPERATION_STATES.restoring : OPERATION_STATES.rollingBack,
+    { mutationOccurred: true, journal: log });
+  save();
+  interrupt(log.direction + '_started');
+  moveRoutes(plan, paths, log, save, interrupt);
+  controls(false, interrupt);
+  const restored = loadPlanFromControl(plan.home, plan.collection_id);
+  if (restored?.plan_hash !== plan.predecessor.plan_hash || routePosition(plan, paths, log) !== 0
+      || catalogIdentityIssues(plan.home, restored, operationPaths(restored),
+        catalogEntry(plan.home, plan.collection_id).catalog).length) {
+    fail('restore_conflict', 'restored controls or routes changed', 'recovery_required');
+  }
+  writeOperation(paths, plan, restoring ? OPERATION_STATES.restored : OPERATION_STATES.rolledBack,
+    { mutationOccurred: true, journal: log });
+  interrupt(log.direction + '_finished');
+}
+
+function publishRoutes(plan, paths, interrupt) {
+  const staged = routeStage(paths);
+  assertSafeManagedPath(plan.home, staged);
+  mkdirSync(dirname(staged), { recursive: true, mode: 0o700 });
+  materializeCollection(plan, paths, staged);
+  const log = prepareRoutes(plan, paths);
+  const controls = routeControls(plan, paths, log);
+  const active = loadPlanFromControl(plan.home, plan.collection_id);
+  verifyRoutes(active, plan);
+  if (routePosition(plan, paths, log) !== 0) fail('route_conflict', 'initial position changed');
+  writeOperation(paths, plan, OPERATION_STATES.prepared, { journal: log });
+  interrupt('after_prepared');
+  const save = () => writeOperation(paths, plan, OPERATION_STATES.applying, { mutationOccurred: true, journal: log });
+  save();
+  moveRoutes(plan, paths, log, save, interrupt);
+  controls(true, interrupt);
+  interrupt('after_catalog_publish');
+  const observed = statusAgainstPlan(plan, paths, { requireCommitted: false });
+  if (observed.status !== 'FILESYSTEM_READY' || upgradeRoutes(active, plan.source.members).blockers.length) {
+    fail('postcondition_failed', observed.issues.join(', ') || 'route conflict', 'recovery_required');
+  }
+  writeOperation(paths, plan, OPERATION_STATES.committed, { mutationOccurred: true, journal: log });
+  interrupt('after_route_commit');
+  return { schema_version: 'skills-refiner.collection.apply.v2', collection_id: plan.collection_id,
+    status: 'FILESYSTEM_READY', runtime_status: 'UNVERIFIED', operation_id: paths.id, plan_hash: plan.plan_hash,
+    mutation_occurred: true, recovery_root: paths.recoveryOperationRoot, quarantine_root: paths.quarantineOperationRoot };
+}
+
 export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPhase = null } = {}) {
   validateManagedPlan(plan);
   refuseRetired(plan.home, plan.collection_id);
@@ -1690,6 +1838,7 @@ export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPh
   let operationPublished = false;
   let stageOwned = false;
   try {
+    if (plan.route_switch) injectFault('after_route_lock', faultPhase, killPhase);
     mkdirSync(dirname(paths.operationRoot), { recursive: true, mode: 0o700 });
     mkdirSync(paths.operationRoot, { recursive: false, mode: 0o700 });
     durableJson(paths.planPath, plan);
@@ -1703,8 +1852,14 @@ export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPh
     mkdirSync(paths.stageRoot, { recursive: false, mode: 0o700 });
     stageOwned = true;
     chmodSync(paths.stageRoot, 0o700);
+    if (plan.route_switch) injectFault('before_route_artifact', faultPhase, killPhase);
     ensureArtifact(plan, paths);
+    if (plan.route_switch) injectFault('after_route_artifact', faultPhase, killPhase);
     copyRecovery(plan, paths);
+    if (plan.route_switch) {
+      mutation = true;
+      return publishRoutes(plan, paths, (phase) => injectFault(phase, faultPhase, killPhase));
+    }
     materializeCollection(plan, paths);
     writeOperation(paths, plan, OPERATION_STATES.prepared);
     injectFault('after_prepared', faultPhase, killPhase);
@@ -1742,6 +1897,10 @@ export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPh
     writeOperation(paths, plan, OPERATION_STATES.committed, { mutationOccurred: true });
     return { schema_version: 'skills-refiner.collection.apply.v2', collection_id: plan.collection_id, status: 'FILESYSTEM_READY', runtime_status: 'UNVERIFIED', operation_id: paths.id, plan_hash: plan.plan_hash, mutation_occurred: true, recovery_root: paths.recoveryOperationRoot, quarantine_root: paths.quarantineOperationRoot };
   } catch (error) {
+    if (plan.route_switch && operationPublished) {
+      if (routeOperation(plan, paths).state !== OPERATION_STATES.committed) reverseRoutes(plan, paths, false);
+      throw error;
+    }
     if (mutation) {
       try { rollback(plan, paths); } catch (rollbackError) {
         try { writeOperation(paths, plan, OPERATION_STATES.recoveryRequired, { mutationOccurred: true, errorCode: rollbackError.code ?? 'rollback_failed' }); } catch {}
@@ -1753,8 +1912,12 @@ export function applyManagedPlan(plan, confirmation, { faultPhase = null, killPh
     if (error instanceof MacosAdapterError) fail('native_mutation_blocked', error.reason, error.status);
     throw error;
   } finally {
-    if (stageOwned && lstatExists(paths.stageRoot)) rmSync(paths.stageRoot, { recursive: true, force: true });
-    releaseLock(paths, lock);
+    try {
+      if (stageOwned && lstatExists(paths.stageRoot)) {
+        if (plan.route_switch) removeEmptyRouteStage(plan, paths);
+        else rmSync(paths.stageRoot, { recursive: true, force: true });
+      }
+    } finally { releaseLock(paths, lock); }
   }
 }
 
@@ -1808,6 +1971,9 @@ function statusAgainstPlan(plan, paths = operationPaths(plan), { requireCommitte
     const operation = readPrivateJson(plan.home, paths.operationPath, 'invalid_operation').value;
     validateManagedOperation(operation);
     if (operation.operation_id !== paths.id || operation.plan_hash !== plan.plan_hash) issues.push('OPERATION_IDENTITY_DRIFT');
+    if (plan.route_switch && operation.state === OPERATION_STATES.committed &&
+        (!operation.route_log || operation.route_log.direction !== 'apply'
+          || operation.route_log.cursor !== operation.route_log.ids.length)) issues.push('ROUTE_LOG_INVALID');
     if (requireCommitted && operation.state !== OPERATION_STATES.committed) issues.push(`OPERATION_NOT_COMMITTED:${operation.state}`);
   } catch { issues.push('OPERATION_MISSING_OR_INVALID'); }
   try {
@@ -1900,7 +2066,7 @@ function statusAgainstPlan(plan, paths = operationPaths(plan), { requireCommitte
     try { if (treeDigest(recoveredCollection) !== plan.predecessor.collection.tree_digest) issues.push('PREDECESSOR_RECOVERY_DRIFT'); } catch { issues.push('PREDECESSOR_RECOVERY_MISSING_OR_INVALID'); }
     for (const exposure of plan.predecessor.exposures) {
       const label = exposure.scope === 'global' ? 'global' : exposure.agent;
-      if (!exactSymlink(predecessorExposurePath(paths.quarantineOperationRoot, exposure), exposure.raw_target)) issues.push(`PREDECESSOR_QUARANTINE_EXPOSURE_DRIFT:${label}`);
+      if (!plan.route_switch && !exactSymlink(predecessorExposurePath(paths.quarantineOperationRoot, exposure), exposure.raw_target)) issues.push(`PREDECESSOR_QUARANTINE_EXPOSURE_DRIFT:${label}`);
       if (!exactSymlink(predecessorExposurePath(paths.recoveryPreState, exposure), exposure.raw_target)) issues.push(`PREDECESSOR_RECOVERY_EXPOSURE_DRIFT:${label}`);
     }
   }
@@ -1921,7 +2087,8 @@ function statusAgainstPlan(plan, paths = operationPaths(plan), { requireCommitte
         ? 'STALE_SAME_REPOSITORY_PROJECTION' : 'BROKEN_PRESERVED_SYMLINK',
       path,
     }));
-  if (!preservedCollisionSetsMatch(plan, nameCollisions, verifiedManagedMembers)) {
+  if (plan.route_switch) issues.push(...routeIssues(plan, paths));
+  if (!preservedCollisionSetsMatch(plan, outsideRoutes(plan, nameCollisions), verifiedManagedMembers)) {
     managementAttention.unshift({ code: 'PRESERVED_COLLISION_SET_CHANGED', path: null });
   }
   return {
@@ -2076,6 +2243,23 @@ function reconcileRetirement(plan, result) {
 
 export function statusManagedCollection({ collectionId, home }) {
   collectionSpec(collectionId);
+  if (collectionId === 'better-skills') {
+    const path = join(home, '.agents/skill-control/collection-mutation.lock');
+    if (lstatExists(path)) {
+      // Other controllers may hold an opaque lock. Mutation always requires exclusive ownership.
+      let owner;
+      try { owner = readPrivateJson(home, path, 'invalid_lock').value; } catch {}
+      if (owner?.route_plan && !processIsAlive(owner.pid)) {
+        const pending = validateManagedPlan(owner.route_plan);
+        if (pending.home !== home || pending.collection_id !== collectionId || !pending.route_switch
+          || operationId(pending) !== owner.operation_id || pending.plan_hash !== owner.plan_hash) fail('invalid_lock', 'invalid route owner');
+        const status = statusAgainstPlan(pending);
+        status.status = 'RECOVERY_REQUIRED';
+        status.issues.unshift('ABANDONED_ROUTE_LOCK');
+        return status;
+      }
+    }
+  }
   const controlPlan = loadPlanFromControl(home, collectionId);
   const catalog = catalogEntry(home, collectionId);
   if (controlPlan !== null) {
@@ -2143,10 +2327,16 @@ function loadOperation(home, id) {
   const root = join(home, '.agents/skill-control/collections', collectionId, 'operations', id);
   let plan;
   try { plan = readPrivateJson(home, join(root, 'plan.json'), 'invalid_operation_plan').value; } catch {
-    plan = readPrivateJson(home, join(home, 'Library/Application Support/skills-refiner/recovery/operations', id, 'plan.json'), 'invalid_operation_plan').value;
+    const recovery = join(home, 'Library/Application Support/skills-refiner/recovery/operations', id, 'plan.json');
+    if (lstatExists(recovery)) plan = readPrivateJson(home, recovery, 'invalid_operation_plan').value;
+    else {
+      const owner = readPrivateJson(home, join(home, '.agents/skill-control/collection-mutation.lock'), 'invalid_operation_plan').value;
+      plan = owner.route_plan;
+      if (!plan?.route_switch || owner.operation_id !== id || owner.plan_hash !== plan.plan_hash) fail('invalid_operation_plan', 'missing plan');
+    }
   }
   validateManagedPlan(plan);
-  if (operationId(plan) !== id) fail('invalid_operation_plan', 'operation id does not match plan');
+  if (plan.home !== home || operationId(plan) !== id) fail('invalid_operation_plan', 'operation id does not match plan');
   return plan;
 }
 function processIsAlive(pid) { if (!Number.isSafeInteger(pid) || pid < 1) return true; try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } }
@@ -2169,7 +2359,7 @@ function isolateStaleLock(plan, paths) {
   });
 }
 
-export function recoverManagedOperation({ home, operationId: requestedId, confirmation }) {
+export function recoverManagedOperation({ home, operationId: requestedId, confirmation, killPhase = null }) {
   const plan = loadOperation(home, requestedId);
   refuseRetired(home, plan.collection_id);
   const paths = operationPaths(plan);
@@ -2182,13 +2372,25 @@ export function recoverManagedOperation({ home, operationId: requestedId, confir
       'recovery_required',
     );
   }
-  isolateStaleLock(plan, paths);
-  const lock = acquireLock(paths, plan);
+  if (!plan.route_switch) isolateStaleLock(plan, paths);
+  const lock = acquireLock(paths, plan, Boolean(plan.route_switch));
   let rollbackStarted = false;
   try {
     refuseRetired(home, plan.collection_id);
-    const existingOperation = readPrivateJson(home, paths.operationPath, 'invalid_operation').value;
-    validateManagedOperation(existingOperation);
+    if (plan.route_switch && !lstatExists(paths.operationPath)) {
+      if (lstatExists(paths.recoveryOperationRoot) || lstatExists(paths.quarantineOperationRoot)
+          || loadPlanFromControl(home, plan.collection_id)?.plan_hash !== plan.predecessor.plan_hash) {
+        fail('missing_route_log', 'cannot reconstruct lost route state', 'recovery_required');
+      }
+      assertSafeManagedPath(home, paths.planPath);
+      mkdirSync(paths.operationRoot, { recursive: true, mode: 0o700 });
+      if (!lstatExists(paths.planPath)) durableJson(paths.planPath, plan);
+      writeOperation(paths, plan, OPERATION_STATES.planned);
+    }
+    const existingOperation = routeOperation(plan, paths);
+    if (plan.route_switch && ![OPERATION_STATES.restored, OPERATION_STATES.rolledBack].includes(existingOperation.state)) {
+      removeEmptyRouteStage(plan, paths);
+    }
     const lockedPendingRepair = pendingRepairAttempt(plan, paths);
     if (lockedPendingRepair !== null) {
       fail(
@@ -2202,6 +2404,10 @@ export function recoverManagedOperation({ home, operationId: requestedId, confir
       const exact = plan.predecessor === null
         ? current.status === 'UNMANAGED'
         : current.status === 'FILESYSTEM_READY' && current.operation_id === plan.predecessor.operation_id;
+      if (plan.route_switch && existingOperation.route_log
+          && routePosition(plan, paths, existingOperation.route_log) !== 0) {
+        fail('recover_retry_conflict', 'restored routes changed', 'recovery_required');
+      }
       if (!exact) fail('recover_retry_conflict', 'terminal operation no longer matches its restored pre-state', 'recovery_required');
       return { schema_version: 'skills-refiner.collection.recover.v2', collection_id: plan.collection_id, status: 'RESTORED_PRESTATE', operation_id: paths.id, mutation_occurred: false, recreated_from_independent_recovery: false };
     }
@@ -2218,6 +2424,16 @@ export function recoverManagedOperation({ home, operationId: requestedId, confir
     }
     if (existingOperation.state === OPERATION_STATES.repairing) {
       fail('legacy_repair_requires_review', 'legacy REPAIRING state cannot use installation recovery', 'recovery_required');
+    }
+    if (plan.route_switch) {
+      reverseRoutes(plan, paths, false, (phase) => injectFault(phase, null, killPhase));
+      const current = statusManagedCollection({ collectionId: plan.collection_id, home });
+      if (current.status !== 'FILESYSTEM_READY' || current.operation_id !== plan.predecessor.operation_id) {
+        fail('recover_retry_conflict', 'restored predecessor requires review', 'recovery_required');
+      }
+      return { schema_version: 'skills-refiner.collection.recover.v2', collection_id: plan.collection_id,
+        status: 'RESTORED_PRESTATE', operation_id: paths.id, mutation_occurred: existingOperation.mutation_occurred,
+        recreated_from_independent_recovery: false };
     }
     rollbackStarted = true;
     const result = rollback(plan, paths);
@@ -2478,6 +2694,9 @@ export function repairManagedCollection({
   if (plan === null) fail('no_active_generation', `no active ${collectionId} generation exists`);
   const paths = operationPaths(plan);
   if (confirmation !== paths.id) fail('confirmation_mismatch', 'repair confirmation must equal operation id');
+  if (plan.route_switch && lstatExists(paths.lockPath) && !pendingRepairAttempt(plan, paths)) {
+    fail('recover_route_first', 'recover the interrupted switch before repair', 'recovery_required');
+  }
   isolateStaleLock(plan, paths);
   const lock = acquireLock(paths, plan);
   let invocationRoot = null;
@@ -2652,7 +2871,7 @@ export function repairManagedCollection({
   }
 }
 
-export function undoManagedOperation({ home, operationId: requestedId, confirmation }) {
+export function undoManagedOperation({ home, operationId: requestedId, confirmation, killPhase = null }) {
   const plan = loadOperation(home, requestedId);
   refuseRetired(home, plan.collection_id);
   const active = loadPlanFromControl(home, plan.collection_id);
@@ -2663,6 +2882,13 @@ export function undoManagedOperation({ home, operationId: requestedId, confirmat
   const lock = acquireLock(paths, plan);
   try {
     refuseRetired(home, plan.collection_id);
+    if (plan.route_switch) {
+      const current = statusManagedCollection({ collectionId: plan.collection_id, home });
+      if (current.status !== 'FILESYSTEM_READY' || current.operation_id !== paths.id) fail('undo_conflict', 'active plan changed');
+      reverseRoutes(plan, paths, true, (phase) => injectFault(phase, null, killPhase));
+      return { schema_version: 'skills-refiner.collection.undo.v2', collection_id: plan.collection_id,
+        status: 'RESTORED', operation_id: paths.id, mutation_occurred: true };
+    }
     writeOperation(paths, plan, OPERATION_STATES.restoring, { mutationOccurred: true });
     const post = join(paths.quarantineOperationRoot, 'post-state/undo');
     for (const root of plan.agent_roots) moveCollectionEntryExclusive({ home: plan.home, source: exposurePath(plan, root), destination: join(post, 'agents', root.agent) });
@@ -2683,6 +2909,7 @@ export function undoManagedOperation({ home, operationId: requestedId, confirmat
     writeOperation(paths, plan, OPERATION_STATES.restored, { mutationOccurred: true });
     return { schema_version: 'skills-refiner.collection.undo.v2', collection_id: plan.collection_id, status: 'RESTORED', operation_id: paths.id, mutation_occurred: true };
   } catch (error) {
+    if (plan.route_switch) throw error;
     try { writeOperation(paths, plan, OPERATION_STATES.recoveryRequired, { mutationOccurred: true, errorCode: error.code ?? 'undo_failed' }); } catch {}
     throw error;
   } finally { releaseLock(paths, lock); }

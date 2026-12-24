@@ -4573,6 +4573,9 @@ static int collection_replace_file_cas_v1(
         int closed = close(temporary_fd) == 0;
         if (!durable || !closed) result = -1;
     }
+    /* Serialize the last compare and rename, including competing stale-lock takeovers.
+       Lock the stable parent, since the destination inode changes on publication. */
+    if (result == 0 && flock(parent_fd, LOCK_EX | LOCK_NB) != 0) result = -2;
     struct stat revalidated;
     int recheck_fd = result == 0 ? openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW) : -1;
     char recheck_hash[SHA256_HEX_BYTES];

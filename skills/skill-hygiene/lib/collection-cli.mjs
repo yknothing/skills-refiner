@@ -69,7 +69,7 @@ function loadPlan(path) {
   try { value = JSON.parse(readFileSync(resolve(path), 'utf8')); } catch (error) { invalid(`cannot read plan: ${error.message}`); }
   if ([COLLECTION_SCHEMAS.plan, COLLECTION_SCHEMAS.priorPlan, COLLECTION_SCHEMAS.olderPlan].includes(value.schema_version)) validateCollectionPlan(value);
   else if ([
-    MANAGED_COLLECTION_SCHEMAS.plan, MANAGED_COLLECTION_SCHEMAS.priorPlan,
+    MANAGED_COLLECTION_SCHEMAS.routedPlan, MANAGED_COLLECTION_SCHEMAS.plan, MANAGED_COLLECTION_SCHEMAS.priorPlan,
     MANAGED_COLLECTION_SCHEMAS.olderPlan, MANAGED_COLLECTION_SCHEMAS.legacyPlan,
   ].includes(value.schema_version)) validateManagedPlan(value);
   else invalid('unsupported plan schema');
@@ -106,10 +106,11 @@ function execute(argv) {
   }
   if (command === 'plan') {
     if (argv[2] !== 'prodcraft' && !managedCollectionIds().includes(argv[2])) invalid();
-    const options = parseOptions(argv.slice(3), new Set(['--source', '--revision', '--output', '--json']));
+    const options = parseOptions(argv.slice(3), new Set(['--source', '--revision', '--output', '--route-manifest', '--json']));
+    if (options['--route-manifest'] && argv[2] !== 'better-skills') invalid();
     const plan = argv[2] === 'prodcraft'
       ? compileProdcraftPlan({ home, sourceRoot: realpathSync(resolve(required(options, '--source'))), revision: required(options, '--revision') })
-      : compileManagedPlan({ collectionId: argv[2], home, sourceRoot: realpathSync(resolve(required(options, '--source'))), revision: required(options, '--revision') });
+      : compileManagedPlan({ collectionId: argv[2], home, routeManifest: options['--route-manifest'], sourceRoot: realpathSync(resolve(required(options, '--source'))), revision: required(options, '--revision') });
     if (options['--output']) writeFileSync(resolve(options['--output']), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     return plan;
   }
@@ -147,7 +148,8 @@ function execute(argv) {
     const options = parseOptions(argv.slice(3), new Set(['--confirm', '--json']));
     return id.startsWith('prodcraft-')
       ? undoProdcraftOperation({ home, operationId: id, confirmation: required(options, '--confirm') })
-      : undoManagedOperation({ home, operationId: id, confirmation: required(options, '--confirm') });
+      : undoManagedOperation({ home, operationId: id, confirmation: required(options, '--confirm'),
+        killPhase: process.env.SKILLS_REFINER_TEST_ALLOW_FAULTS === '1' ? process.env.SKILLS_REFINER_TEST_KILL_PHASE : null });
   }
   if (command === 'recover') {
     const id = argv[2];
@@ -155,7 +157,8 @@ function execute(argv) {
     const options = parseOptions(argv.slice(3), new Set(['--confirm', '--json']));
     return id.startsWith('prodcraft-')
       ? recoverProdcraftOperation({ home, operationId: id, confirmation: required(options, '--confirm') })
-      : recoverManagedOperation({ home, operationId: id, confirmation: required(options, '--confirm') });
+      : recoverManagedOperation({ home, operationId: id, confirmation: required(options, '--confirm'),
+        killPhase: process.env.SKILLS_REFINER_TEST_ALLOW_FAULTS === '1' ? process.env.SKILLS_REFINER_TEST_KILL_PHASE : null });
   }
   invalid();
 }

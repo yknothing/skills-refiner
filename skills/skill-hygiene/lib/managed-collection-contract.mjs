@@ -5,6 +5,7 @@ import { canonicalJson } from './cleanup-contract.mjs';
 import { collectionSpec } from './collection-specs.mjs';
 
 export const MANAGED_COLLECTION_SCHEMAS = Object.freeze({
+  routedPlan: 'skills-refiner.managed-collection.plan.v6',
   plan: 'skills-refiner.managed-collection.plan.v5',
   priorPlan: 'skills-refiner.managed-collection.plan.v4',
   olderPlan: 'skills-refiner.managed-collection.plan.v3',
@@ -12,6 +13,9 @@ export const MANAGED_COLLECTION_SCHEMAS = Object.freeze({
   index: 'skills-refiner.managed-collection.index.v2',
   operation: 'skills-refiner.managed-collection.operation.v2',
 });
+
+export const DIRECT_MEMBERS = Object.freeze(['bs-prose-master', 'bs-windows-health-audit', 'bs-goal-loop']);
+export const DIRECT_ROOTS = Object.freeze(['.claude/skills', '.gemini/skills']);
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/u;
 const REVISION = /^[0-9a-f]{40}$/u;
@@ -89,7 +93,8 @@ function preservedCollision(collision, label, home) {
 }
 
 export function validateManagedPlan(plan) {
-  const current = plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.plan;
+  const routed = plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.routedPlan;
+  const current = routed || plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.plan;
   const prior = plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.priorPlan;
   const older = plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.olderPlan;
   const legacy = plan?.schema_version === MANAGED_COLLECTION_SCHEMAS.legacyPlan;
@@ -97,6 +102,7 @@ export function validateManagedPlan(plan) {
     'schema_version', 'collection_id', 'home', 'source', 'receipt', 'legacy', 'projections',
     'predecessor', 'target', 'control', 'controller', 'agent_roots', 'created_at', 'plan_hash',
     ...(current || prior || older ? ['preserved_collisions'] : []),
+    ...(routed ? ['route_switch'] : []),
   ]), 'plan');
   if (!current && !prior && !older && !legacy) fail('plan schema is invalid');
   const spec = collectionSpec(plan.collection_id);
@@ -270,6 +276,29 @@ export function validateManagedPlan(plan) {
     for (const field of ['first_installed_at', 'last_updated_at']) timestamp(catalog.lifecycle.receipt_history[field], `plan.predecessor.catalog_entry.lifecycle.receipt_history.${field}`);
     for (const field of ['plan_created_at', 'first_activated_at', 'current_generation_activated_at']) timestamp(catalog.lifecycle[field], `plan.predecessor.catalog_entry.lifecycle.${field}`);
   }
+  if (routed) {
+    if (plan.collection_id !== 'better-skills' || !plan.predecessor || plan.predecessor.accepted_drift.length
+        || plan.projections.length) fail('route switch requires a healthy Better Skills predecessor');
+    const routes = plan.route_switch;
+    exactKeys(routes, new Set(['archive_digest', 'entries']), 'route_switch');
+    digest(routes.archive_digest, 'route_switch.archive_digest');
+    if (!Array.isArray(routes.entries) || !routes.entries.length) fail('missing route entries');
+    const names = DIRECT_MEMBERS.filter((name) => routes.entries.some((r) => r.name === name));
+    if (routes.entries.length !== names.length * 3) fail('unexpected route count');
+    let i = 0;
+    for (const name of names) {
+      if (!plan.source.members.some((m) => m.name === name)) fail('missing route member');
+      for (const root of ['.agents/skills', ...DIRECT_ROOTS]) {
+        const entry = routes.entries[i++];
+        exactKeys(entry, new Set(['name', 'key', 'link', 'manifest']), 'route entry');
+        if (entry.name !== name || entry.key !== join(root, name)) fail('invalid route key');
+        nullableText(entry.link, 'route link');
+        if (entry.manifest !== null) digest(entry.manifest, 'route manifest');
+        if (root === '.agents/skills' ? entry.link !== null || !entry.manifest
+          : (entry.link === null) !== (entry.manifest === null)) fail('invalid route type');
+      }
+    }
+  }
   digest(plan.plan_hash, 'plan.plan_hash');
   if (computeManagedPlanHash(plan) !== plan.plan_hash) fail('plan.plan_hash does not match content');
   return plan;
@@ -308,7 +337,19 @@ export function validateManagedIndex(index) {
 }
 
 export function validateManagedOperation(operation) {
-  exactKeys(operation, new Set(['schema_version', 'collection_id', 'operation_id', 'plan_hash', 'state', 'updated_at', 'mutation_occurred', 'error_code']), 'operation');
+  exactKeys(operation, new Set(['schema_version', 'collection_id', 'operation_id', 'plan_hash', 'state', 'updated_at', 'mutation_occurred', 'error_code',
+    ...(operation?.route_log ? ['route_log'] : [])]), 'operation');
+  if (operation.route_log) {
+    const { checksum, ...log } = operation.route_log;
+    exactKeys(log, new Set(['ids', 'cursor', 'activated_at', 'direction']), 'route log');
+    const computed = createHash('sha256').update(canonicalJson([operation.plan_hash, log])).digest('hex');
+    if (operation.collection_id !== 'better-skills' || checksum !== computed
+        || !['apply', 'undo', 'rollback'].includes(log.direction)
+        || !Array.isArray(log.ids) || log.ids.length > 17 || !log.ids.length
+        || !Number.isSafeInteger(log.cursor) || log.cursor < 0 || log.cursor > log.ids.length) fail('invalid route log');
+    for (const id of log.ids) digest(id, 'route identity');
+    timestamp(log.activated_at, 'route activation');
+  }
   if (operation.schema_version !== MANAGED_COLLECTION_SCHEMAS.operation) fail('operation schema is invalid');
   collectionSpec(operation.collection_id);
   if (!operationPattern(operation.collection_id).test(operation.operation_id ?? '')) fail('operation id is invalid');

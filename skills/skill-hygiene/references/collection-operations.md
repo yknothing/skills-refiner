@@ -153,6 +153,59 @@ live plan, alter active control records, certify native loading, or provide
 process-crash recovery for a live rollout. Validate native selection separately
 before considering a deployment.
 
+#### Publish the verified routes with the collection
+
+Use a reviewed, remote-tracked successor and the archive above. Keep other
+writers and Agent reloads idle during the cutover. The collection lock
+serializes controller mutations. Independent readers can still see intermediate
+paths during a multi-file switch.
+
+```bash
+bash bin/skills-refiner collection plan better-skills \
+  --source "$CLEAN_SUCCESSOR" --revision "$REVISION" \
+  --route-manifest "$NEW_PRIVATE_DIR/manifest.json" --output "$PLAN" --json
+```
+
+Without this explicit option conflicting routes still block planning. Review
+the v6 plan hash, archive digest, exact predecessor and every route. The plan
+binds identities at planning time. Keep the original archive offline. Apply
+rechecks the live entries under the shared lock and makes fresh private
+recovery copies. No archive path supplies live replacement bytes. Unsupported
+overrides, changed inputs or unverified revisions require a new review.
+
+```bash
+bash bin/skills-refiner collection apply --plan "$PLAN" --confirm "$PLAN_HASH" --json
+bash bin/skills-refiner collection status better-skills --fresh --json
+```
+
+The private lock identifies the operation even before its directory exists.
+Before the first rename, the controller saves the ordered identities, direction,
+cursor and activation time in the checksummed `operation.json` route log.
+Original directories and replaced links move into operation quarantine.
+Existing collection exposures remain in place. The controller checkpoints
+after each exclusive move, publishes the active record and both catalogs,
+then marks the operation `COMMITTED` after checking the filesystem.
+
+After process termination use the operation ID from status. Inspect unexpected
+paths first. Do not delete the lock, move backups or run a different upgrade.
+
+```bash
+bash bin/skills-refiner collection recover "$ID" --confirm "$ID" --json
+bash bin/skills-refiner collection status better-skills --fresh --json
+```
+
+Recovery takes over only a matching abandoned lock. A live or reused PID
+blocks takeover. Recovery accepts the recorded file layout or a single
+rename ahead in the recorded direction. A changed original, occupied path,
+foreign control record or damaged journal needs manual review. Preserve
+partial staging files if artifact preparation stopped. Recovery reverses
+uncommitted publication, retains an active committed version and finishes
+interrupted undo. Repeat recovery with the same ID after a second interruption.
+For a deliberate rollback of a healthy active version, use
+`collection undo "$ID" --confirm "$ID" --json` and verify status again.
+Check native loading independently. Process-interruption tests do not
+establish power-loss durability or uninterrupted access for external readers.
+
 #### Preserved paths
 
 An unqualified same-name directory is preserved unless it occupies the required

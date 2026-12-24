@@ -19,7 +19,7 @@ function requireMatch(ok, reason) {
   if (!ok) throw new ManagedCollectionError('route_rehearsal_blocked', reason);
 }
 
-function inputs(home, names) {
+export function inputs(home, names) {
   const entries = [];
   for (const name of names) {
     for (const root of [flat, ...DIRECT_ROOTS]) {
@@ -44,7 +44,7 @@ function inputs(home, names) {
   return entries;
 }
 
-function copyVerified(home, key, destination, targetKey = key, runtimeHome = home) {
+export function copyVerified(home, key, destination, targetKey = key, runtimeHome = home) {
   const path = join(home, key);
   const target = join(destination, targetKey);
   const before = identity(home, path, runtimeHome);
