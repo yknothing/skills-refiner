@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 
 import { COLLECTION_SCHEMAS, CollectionContractError, validateCollectionPlan } from './collection-contract.mjs';
 import { MANAGED_COLLECTION_SCHEMAS, ManagedCollectionContractError, validateManagedPlan } from './managed-collection-contract.mjs';
+import { rehearseRoutes } from './route-rehearsal.mjs';
 import { managedCollectionIds } from './collection-specs.mjs';
 import {
   applyManagedPlan,
@@ -83,6 +84,12 @@ function execute(argv) {
     parseOptions(argv.slice(2), new Set(['--fresh', '--json']));
     const listed = listManagedCollections({ home });
     return { ...listed, collections: [statusProdcraftCollection({ home }), ...listed.collections] };
+  }
+  if (command === 'rehearse-routes') {
+    if (argv[2] !== 'better-skills') invalid();
+    const options = parseOptions(argv.slice(3), new Set(['--source', '--output', '--json']));
+    return rehearseRoutes({ home, sourceRoot: resolve(required(options, '--source')),
+      output: resolve(required(options, '--output')) });
   }
   if (command === 'changes') {
     if (!managedCollectionIds().includes(argv[2])) invalid('changes requires a declarative managed collection');

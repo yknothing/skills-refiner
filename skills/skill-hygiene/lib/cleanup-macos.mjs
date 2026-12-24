@@ -971,10 +971,11 @@ function collectionPathParts(home, path, name) {
   return { path: verified, parentRelative, leaf };
 }
 
-export function inspectCollectionEntry({ home = process.env.HOME, path } = {}) {
+// An external archive can be inspected without creating or executing a helper in it.
+export function inspectCollectionEntry({ home = process.env.HOME, path, runtimeHome = home } = {}) {
   const verifiedHome = safePath(home, 'home');
   const entry = collectionPathParts(verifiedHome, path, 'path');
-  const helper = ensureMacosHelper({ home: verifiedHome });
+  const helper = ensureMacosHelper({ home: runtimeHome });
   return invokeHelper(helper, [
     'collection-inspect-v1', verifiedHome, entry.parentRelative, entry.leaf,
   ]);

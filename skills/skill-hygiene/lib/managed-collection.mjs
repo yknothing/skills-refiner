@@ -531,19 +531,22 @@ function projectionRoots(home, skillsRoot) {
 }
 
 // A filesystem prerequisite only. A successful native load still needs separate evidence.
-function upgradeRoutes(active, members) {
+export const DIRECT_MEMBERS = Object.freeze(['bs-prose-master', 'bs-windows-health-audit', 'bs-goal-loop']);
+export const DIRECT_ROOTS = Object.freeze(['.claude/skills', '.gemini/skills']);
+
+export function upgradeRoutes(active, members) {
   const prior = new Map(active.source.members.map((m) => [m.name, m.tree_digest]));
   const changed = members.filter((m) => prior.get(m.name) !== m.tree_digest).map((m) => m.name);
   const blockers = [];
   if (changed.length) {
     const global = join(active.home, '.agents/skills');
-    const direct = new Set(['.claude/skills', '.gemini/skills']
+    const direct = new Set(DIRECT_ROOTS
       .map((p) => join(active.home, p)));
     const roots = new Set([global, ...projectionRoots(active.home, global).map((r) => r.root),
       ...direct, ...NESTED_PROJECTIONS.map((p) => join(active.home, p))]);
     for (const name of changed) {
       const expected = join(active.target.collection_root, name);
-      const verified = ['bs-prose-master', 'bs-windows-health-audit', 'bs-goal-loop'].includes(name);
+      const verified = DIRECT_MEMBERS.includes(name);
       for (const root of roots) {
         const path = join(root, name);
         let reason;
@@ -1312,7 +1315,7 @@ function ensureArtifact(plan, paths) {
 
 // A draft is a comparison, never an installable plan. Compare package paths
 // after reference relocation so a generated link is not mistaken for an edit.
-function fileInventory(root) {
+export function fileInventory(root) {
   const files = new Map();
   let budget = 128 * 1024 * 1024;
   function walk(path) {
@@ -1355,7 +1358,7 @@ function previewFiles(root, spec, destination) {
   return fileInventory(destination);
 }
 
-export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
+export function reviewManagedChanges({ home, collectionId, sourceRoot }, inspectPreview = null) {
   refuseRetired(home, collectionId);
   const spec = collectionSpec(collectionId);
   const plan = loadPlanFromControl(home, collectionId);
@@ -1412,10 +1415,10 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     const preserve = rows.some((r) => ['conflict', 'installed_only'].includes(r.kind));
     const registryBlocked = !headSpec || (collectionId === 'better-skills'
       && headSpec.members.length < plan.source.members.length);
-    const routes = collectionId === 'better-skills' && !registryBlocked
-      ? upgradeRoutes(plan, headSpec.members.map(({ name }) => ({
-        name, tree_digest: deployedTreeDigest(join(temp, 'committed', name)),
-      }))) : null;
+    const members = collectionId === 'better-skills' && !registryBlocked
+      ? headSpec.members.map(({ name }) => ({ name, tree_digest: deployedTreeDigest(join(temp, 'committed', name)) }))
+      : null;
+    const routes = members && upgradeRoutes(plan, members);
     const next = ancestor !== plan.source.revision ? 'reconcile_base' : preserve ? 'preserve_installed'
       : dirty ? 'review_draft' : registryBlocked ? 'review_registry'
         : !tracked ? 'local_candidate'
@@ -1426,7 +1429,7 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
         || fingerprint(fileInventory(plan.target.collection_root)) !== initial) {
       fail('change_race', 'generation changed during review');
     }
-    return {
+    const report = {
       schema_version: 'skills-refiner.collection.changes.v1', collection_id: collectionId,
       operation_id: paths.id, registered_revision: plan.source.revision, head, ancestor,
       ...(collectionId === 'better-skills' && {
@@ -1438,6 +1441,8 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
       remote_tracked: tracked, package_dirty: dirty, controller_status: current.status,
       issues: current.issues, next, rows, mutation_occurred: false,
     };
+    // Keep the exact packaged tree private and available only during this synchronous review.
+    return inspectPreview ? inspectPreview({ report, plan, members, candidate: join(temp, 'committed') }) : report;
   } finally { rmSync(temp, { recursive: true, force: true }); }
 }
 

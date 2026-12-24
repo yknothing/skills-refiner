@@ -121,6 +121,40 @@ The controller repeats this check before apply and under lock. Initial migration
 repair, undo and retirement retain their own checks. A clear filesystem result
 does not prove native loading, downstream use or adoption.
 
+#### Rehearse a route change
+
+Run from the controller checkout on macOS with Node 24. Use a new archive
+directory outside HOME and Git, under a trusted private parent.
+
+```bash
+bash bin/skills-refiner collection rehearse-routes better-skills \
+  --source "$CLEAN_SUCCESSOR" --output "$NEW_PRIVATE_DIR" --json
+```
+
+This opt-in rehearsal accepts a clean committed package, including a local
+candidate. It requires an existing healthy generation and independent flat
+directories for the affected skills above. Both direct roots must exist.
+Unexpected overrides, indirect roots and additional conflicting paths need
+separate review. The normal remote-tracking and apply checks remain in force.
+
+The archive contains `originals/<name>` plus a final `manifest.json`. Check the
+registered revision, candidate HEAD, package digest, original entries (including
+raw link text and missing paths), and per-file content and executable flags.
+A null side means that file is absent. Verify the archive before trusting it.
+An incomplete run has no success manifest. Never point an Agent at the archive.
+
+In a fresh temporary HOME the rehearsal mirrors the affected routes and
+collection, stages the packaged commit, and uses identity-checked exclusive
+moves. The reverse pass checks all destinations and saved identities before
+restoration. A conflict blocks the rehearsal. The temporary mirror is discarded.
+The three counts are blockers before, after switching and after rollback.
+`RESTORED` covers this private mirror only. The operation does not create a
+live plan, alter active control records, certify native loading, or provide
+process-crash recovery for a live rollout. Validate native selection separately
+before considering a deployment.
+
+#### Preserved paths
+
 An unqualified same-name directory is preserved unless it occupies the required
 collection/exposure path. An unplanned receipt-owned name or a source-scoped
 receipt rewrite fails closed.
