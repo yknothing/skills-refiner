@@ -162,7 +162,9 @@ export function routeIssues(plan, paths) {
         if (lstatSync(path, { throwIfNoEntry: false })) throw new Error();
         const backup = join(paths.recoveryPreState, 'routes', name);
         const saved = join(paths.quarantineOperationRoot, 'routes', key);
-        if (!same([...fileInventory(backup)], [...fileInventory(saved)])) throw new Error();
+        if (inspectCollectionEntry({ home: plan.home, path: backup }).security_metadata_hash
+              !== inspectCollectionEntry({ home: plan.home, path: saved }).security_metadata_hash
+            || !same([...fileInventory(backup)], [...fileInventory(saved)])) throw new Error();
       } else if (realpathSync(path) !== target || readlinkSync(path) !== (retained ? link : target)) throw new Error();
       if (manifest && identity(plan.home, retained ? path : join(paths.quarantineOperationRoot, 'routes', key)) !== manifest) throw new Error();
     } catch { issues.push('ROUTE_DRIFT:' + key); }

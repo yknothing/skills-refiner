@@ -1733,7 +1733,8 @@ function routeControls(plan, paths, log) {
     fail('route_control_conflict', 'catalogs differ outside this transaction', 'recovery_required');
   }
   // If interrupted between catalogs, reuse the timestamp already on the restored side.
-  const restoredAt = catalogs.find((s) => s.prior)?.input.value.updated_at ?? new Date().toISOString();
+  const restoredAt = catalogs.find((s) => s.prior)?.input.value.updated_at
+    ?? (catalogs[0].input.value.updated_at === stamp ? log.catalog_updated_at : catalogs[0].input.value.updated_at);
   return (forward, interrupt) => {
     for (const [i, { path, input, prior, previous, next }] of snapshots.entries()) {
       if (prior === forward) {
@@ -1804,6 +1805,7 @@ function publishRoutes(plan, paths, interrupt) {
   mkdirSync(dirname(staged), { recursive: true, mode: 0o700 });
   materializeCollection(plan, paths, staged);
   const log = prepareRoutes(plan, paths);
+  log.catalog_updated_at = readPrivateJson(plan.home, paths.catalogPath, 'route_control_invalid').value.updated_at;
   const controls = routeControls(plan, paths, log);
   const active = loadPlanFromControl(plan.home, plan.collection_id);
   verifyRoutes(active, plan);
@@ -2243,12 +2245,14 @@ function reconcileRetirement(plan, result) {
 
 export function statusManagedCollection({ collectionId, home }) {
   collectionSpec(collectionId);
+  let unreadableLock = false;
   if (collectionId === 'better-skills') {
     const path = join(home, '.agents/skill-control/collection-mutation.lock');
     if (lstatExists(path)) {
       // Other controllers may hold an opaque lock. Mutation always requires exclusive ownership.
       let owner;
-      try { owner = readPrivateJson(home, path, 'invalid_lock').value; } catch {}
+      try { owner = readPrivateJson(home, path, 'invalid_lock').value; }
+      catch { unreadableLock = lstatExists(path); }
       if (owner?.route_plan && !processIsAlive(owner.pid)) {
         const pending = validateManagedPlan(owner.route_plan);
         if (pending.home !== home || pending.collection_id !== collectionId || !pending.route_switch
@@ -2263,6 +2267,12 @@ export function statusManagedCollection({ collectionId, home }) {
   const controlPlan = loadPlanFromControl(home, collectionId);
   const catalog = catalogEntry(home, collectionId);
   if (controlPlan !== null) {
+    if (unreadableLock) {
+      const status = statusAgainstPlan(controlPlan);
+      status.status = 'RECOVERY_REQUIRED';
+      status.issues.unshift('UNREADABLE_MUTATION_LOCK');
+      return status;
+    }
     const interrupted = pendingManagedOperation(home, collectionId, { activeOperationId: operationId(controlPlan) });
     if (interrupted !== null) {
       const interruptedResult = statusAgainstPlan(interrupted.plan, operationPaths(interrupted.plan));

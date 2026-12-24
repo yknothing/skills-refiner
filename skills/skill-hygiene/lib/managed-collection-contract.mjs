@@ -341,7 +341,7 @@ export function validateManagedOperation(operation) {
     ...(operation?.route_log ? ['route_log'] : [])]), 'operation');
   if (operation.route_log) {
     const { checksum, ...log } = operation.route_log;
-    exactKeys(log, new Set(['ids', 'cursor', 'activated_at', 'direction']), 'route log');
+    exactKeys(log, new Set(['ids', 'cursor', 'activated_at', 'catalog_updated_at', 'direction']), 'route log');
     const computed = createHash('sha256').update(canonicalJson([operation.plan_hash, log])).digest('hex');
     if (operation.collection_id !== 'better-skills' || checksum !== computed
         || !['apply', 'undo', 'rollback'].includes(log.direction)
@@ -349,6 +349,7 @@ export function validateManagedOperation(operation) {
         || !Number.isSafeInteger(log.cursor) || log.cursor < 0 || log.cursor > log.ids.length) fail('invalid route log');
     for (const id of log.ids) digest(id, 'route identity');
     timestamp(log.activated_at, 'route activation');
+    timestamp(log.catalog_updated_at, 'prior catalog time');
   }
   if (operation.schema_version !== MANAGED_COLLECTION_SCHEMAS.operation) fail('operation schema is invalid');
   collectionSpec(operation.collection_id);

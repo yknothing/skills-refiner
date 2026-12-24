@@ -198,7 +198,9 @@ Recovery takes over only a matching abandoned lock. A live or reused PID
 blocks takeover. Recovery accepts the recorded file layout or a single
 rename ahead in the recorded direction. A changed original, occupied path,
 foreign control record or damaged journal needs manual review. Preserve
-partial staging files if artifact preparation stopped. Recovery reverses
+partial staging files if artifact preparation stopped. The independent
+backup is for manual reconciliation when an original is missing or edited.
+Automatic rollback requires the original identity. Recovery reverses
 uncommitted publication, retains an active committed version and finishes
 interrupted undo. Repeat recovery with the same ID after a second interruption.
 For a deliberate rollback of a healthy active version, use

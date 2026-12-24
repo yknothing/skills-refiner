@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,13 +84,21 @@ function baseline(f) {
 
 test('joint publication keeps the original directories and restores the exact predecessor', (t) => {
   const f = routed(t);
+  const catalog = join(f.home, '.agents/skill-control/catalog.json');
+  const before = JSON.parse(readFileSync(catalog));
   assert.equal(cli(f, 'apply').status, 'FILESYSTEM_READY');
   assert.equal(statusManagedCollection(f).operation_id, f.id);
   const log = JSON.parse(readFileSync(f.op)).route_log;
   assert.equal(log.ids.length, log.cursor);
   for (const key of [direct, extra]) assert.equal(realpathSync(join(f.home, key)), join(f.home, target));
   assert.equal(existsSync(join(f.home, flat)), false);
+  const backup = join(f.plan.control.recovery_root, 'operations', f.id, 'pre-state/routes', name, 'local.sh');
+  chmodSync(backup, 0o500);
+  assert.equal(statusManagedCollection(f).status, 'DRIFTED');
+  cli(f, 'undo', null, true);
+  chmodSync(backup, 0o700);
   assert.equal(cli(f, 'undo').status, 'RESTORED');
+  assert.deepEqual(JSON.parse(readFileSync(catalog)), before);
   cli(f, 'recover');
   baseline(f);
 });
@@ -100,6 +108,14 @@ for (const phase of ['after_route_lock', 'before_route_artifact', 'after_prepare
     const f = routed(t);
     cli(f, 'apply', phase);
     assert.equal(statusManagedCollection(f).status, 'RECOVERY_REQUIRED');
+    if (phase === 'after_route_lock') {
+      const bytes = readFileSync(f.lock);
+      writeFileSync(f.lock, '{');
+      assert.equal(statusManagedCollection(f).issues[0], 'UNREADABLE_MUTATION_LOCK');
+      cli(f, 'recover', null, true);
+      assert.equal(readFileSync(f.lock, 'utf8'), '{');
+      writeFileSync(f.lock, bytes);
+    }
     if (phase === 'apply_control_2') {
       cli(f, 'recover', 'rollback_move_4');
       cli(f, 'recover', 'rollback_control_2');
