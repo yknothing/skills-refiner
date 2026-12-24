@@ -52,6 +52,7 @@ jobs:
           bash skills/skill-debug/tests/test-doctor.sh
           bash skills/skill-debug/tests/test-trace.sh
           bash skills/skill-debug/tests/test-probe.sh
+          python3 -IB skills/skill-debug/tests/test-skill-usage.py
           bash skills/skill-debug/tests/test-dashboard.sh
           bash skills/skill-debug/tests/test-observability-regressions.sh
           bash skills/skill-debug/tests/test-platform-contract.sh
