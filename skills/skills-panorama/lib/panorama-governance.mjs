@@ -15,7 +15,7 @@ const agentRoots = {
   qwen: '.qwen/skills', cline: '.cline/skills', 'workbuddy-ai': '.workbuddy-ai/skills',
 };
 
-function readBounded(path, limit) {
+export function readBounded(path, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd);

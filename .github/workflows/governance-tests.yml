@@ -92,6 +92,7 @@ jobs:
       - name: Run panorama contracts and CLI
         run: |
           node --test skills/skills-panorama/tests/test-governance.mjs
+          node --test skills/skills-panorama/tests/test-panorama-compare.mjs
           node --test skills/skills-panorama/tests/test-panorama-gaps.mjs
           node --test skills/skills-panorama/tests/test-panorama-html.mjs
           SKILLS_REFINER_NODE_BIN="$(command -v node)" bash skills/skills-panorama/tests/test-panorama-cli.sh

@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Panorama comparison v1 — private read-only view",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "before",
+    "after",
+    "commonAgents",
+    "rows"
+  ],
+  "properties": {
+    "schema": {
+      "const": "panorama-comparison.v1"
+    },
+    "before": {
+      "$ref": "#/$defs/frame"
+    },
+    "after": {
+      "$ref": "#/$defs/frame"
+    },
+    "commonAgents": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/row"
+      }
+    }
+  },
+  "$defs": {
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generation",
+        "at",
+        "report",
+        "collector",
+        "agents",
+        "build"
+      ],
+      "properties": {
+        "generation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+        },
+        "report": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "collector": {
+          "enum": [
+            "COMPLETE",
+            "DEGRADED"
+          ]
+        },
+        "agents": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "build": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "level",
+        "body",
+        "tree",
+        "revision",
+        "origin"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "pattern": "^/entries/[0-9]+/identity/variants/[0-9]+$"
+        },
+        "level": {
+          "enum": [
+            "source_qualified",
+            "path_qualified"
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^sha256:[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "level": {
+                "const": "source_qualified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "origin": {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              "tree": {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              "revision": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "origin": {
+                "type": "null"
+              },
+              "tree": {
+                "type": "null"
+              },
+              "revision": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "target",
+        "left",
+        "right",
+        "delta"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "left": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/side"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "right": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/side"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delta": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "body",
+            "tree",
+            "revision"
+          ],
+          "properties": {
+            "body": {
+              "enum": [
+                "same",
+                "different",
+                "unknown"
+              ]
+            },
+            "tree": {
+              "enum": [
+                "same",
+                "different",
+                "unknown"
+              ]
+            },
+            "revision": {
+              "enum": [
+                "same",
+                "different",
+                "unknown"
+              ]
+            }
+          }
+        }
+      },
+      "not": {
+        "properties": {
+          "left": {
+            "type": "null"
+          },
+          "right": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
