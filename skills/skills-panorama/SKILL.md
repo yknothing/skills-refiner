@@ -96,7 +96,12 @@ bash skills/skills-panorama/bin/skill-panorama.sh --history-local --evidence-dir
 
 - `bodies` 单列 `pi-body.json`、`kilo-body.json` 和 `{codex,claude}-isolated-body.json`
   的正文摘要及读取结果。隔离调用的多次请求合并为一条，缺少身份时不猜测名称。
-- `invocations` 仅接受显式选择的 `claude-skill-events.json` 元数据数组。只保留主会话的
+- `workspace-usage.json` 来自可选的 `skill-debug/bin/skill-usage.py --agents codex cursor claude opencode`。
+  在目标工作目录运行。仅导入核对后的摘要，不附带原始会话。OpenCode、Claude 的工具调用和
+  Cursor、Codex 的文件读取分别计入调用、正文记录。部分读取不算完整加载。测试调用也会被统计。
+- `*-changes.json` 来自同级控制器的 `collection changes ID --source DIR --json`，文件名使用小写字母、数字和连字符。
+  报告核对提交过的操作与来源版本，保留采集时的本地候选状态，不代表当前部署或升级许可。
+- `invocations` 还接受显式选择的 `claude-skill-events.json` 元数据数组。只保留主会话的
   `sessionId`、`cwd`、UTC 毫秒 `timestamp`、`type` 与单项 `message.content`。
   assistant 的 `tool_use` 保留 `name=Skill`、`id` 和 `input.skill`，user 的 `tool_result`
   保留 `tool_use_id` 和布尔 `is_error`。不传原始会话、参数正文或结果正文。

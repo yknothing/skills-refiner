@@ -106,7 +106,7 @@ function attempt(plan, e, releases, prior) {
 
 // Inputs have already passed controller validation. Windows end even at an
 // uncommitted successor: conservatively stop attributing subsequent evidence.
-export function buildHistory({ profiles, releases, evidence, archives = [], coverage = [], bodies = [], invocations = [] }) {
+export function buildHistory({ profiles, releases, evidence, archives = [], coverage = [], bodies = [], invocations = [], changes = [] }) {
   const orderedProfiles = [...profiles].sort((a, b) => a.plan.generated_at.localeCompare(b.plan.generated_at));
   const probes = evidence.filter((e) => e.schema_version.endsWith('.v2')).sort(ordered);
   const used = new Set();
@@ -150,15 +150,25 @@ export function buildHistory({ profiles, releases, evidence, archives = [], cove
   const calls = new Map();
   for (const item of invocations) {
     const old = calls.get(item.id);
-    if (old && (item.name !== old.name || item.at !== old.at
+    if (old && (item.name !== old.name || item.at !== old.at || old.host !== item.host || old.cwd !== item.cwd
+        || (old.usage !== 'requested' && item.usage !== 'requested' && old.usage !== item.usage)
+        || (old.digest && item.digest && old.digest !== item.digest)
         || (old.completed && item.completed && (old.completed !== item.completed || old.usage !== item.usage)))) {
       throw new Error('contradictory_skill_events');
     }
-    if (!old?.completed) calls.set(item.id, item);
+    if (!old || old.usage === 'requested' || item.completed) calls.set(item.id, item);
   }
-  const uniqueBodies = new Map(bodies.map((b) => [JSON.stringify(b), b]));
+  const uniqueBodies = new Map();
+  for (const body of bodies) {
+    const id = body.id ?? JSON.stringify(body);
+    const prior = uniqueBodies.get(id);
+    if (prior && ['host', 'name', 'digest', 'method', 'cwd', 'at'].some((k) => prior[k] !== body[k])) {
+      throw new Error('contradictory_read_events');
+    }
+    uniqueBodies.set(id, body);
+  }
   return {
     schema: 'skills-refiner.discovery-history.v1', operations, versions, unassigned, archives, coverage,
-    bodies: [...uniqueBodies.values()], invocations: [...calls.values()],
+    bodies: [...uniqueBodies.values()], invocations: [...calls.values()], changes,
   };
 }

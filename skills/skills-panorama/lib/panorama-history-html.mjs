@@ -61,6 +61,23 @@ function hostCard(o, host) {
   };
 }
 
+function reviewCard(review) {
+  const action = {
+    aligned: '已对齐', reconcile_base: '先核对分支基线', preserve_installed: '先保留安装端修改',
+    review_draft: '审核工作副本', local_candidate: '本地候选，待登记',
+    review_drift: '核对部署漂移', review_upgrade: '可评估升级',
+  }[review.next];
+  const kinds = { conflict: '两端冲突', installed_only: '仅安装端', source_only: '仅源码侧',
+    worktree_only: '工作副本覆盖提交', captured: '已含安装端修改' };
+  return `<details class="evidence"><summary>${html(review.collection)} · ${html(review.head.slice(0, 12))} · ${action}</summary>
+    ${facts([['控制器状态', review.state], ['登记版本', review.revision], ['源码 HEAD', review.head],
+      ['包内有未提交修改', review.dirty ? '是' : '否'], ['本地有远端跟踪引用包含 HEAD', review.tracked ? '是' : '否'],
+      ['包文件与安装一致', review.draft === review.installed ? '是' : '否'],
+      ['工作副本摘要', review.draft], ['安装文件摘要', review.installed], ['来源摘要', review.source]])}
+    <ul>${review.rows.map((r) => `<li>${kinds[r.kind]} · ${html(r.path)}</li>`).join('')}</ul>
+    <p>仅对照包文件，不替代来源登记、控制器生效或宿主验证。</p></details>`;
+}
+
 function usageCard(call) {
   const status = { invoked: '工具返回成功', failed: '工具返回失败', requested: '只有调用请求' }[call.usage];
   return {
@@ -68,19 +85,20 @@ function usageCard(call) {
     status, tags: ['usage'], review: call.usage !== 'invoked', search: JSON.stringify(call),
     body: `<p class="notice">只核对归档中同一会话、工作目录和调用编号的 Skill 工具事件。工具成功不证明正文版本、指令遵循或任务完成。</p>
       ${facts([['调用状态', status], ['工作目录', call.cwd], ['请求时间', timestamp(call.at)],
-        ['返回时间', timestamp(call.completed)], ['调用摘要', call.id], ['文件摘要', call.source]])}`,
+        ['返回时间', timestamp(call.completed)], ['返回内容摘要', call.digest ?? '未记录'], ['调用摘要', call.id], ['文件摘要', call.source]])}`,
   };
 }
 
 function bodyCard(b) {
   const isolated = b.method === 'isolated_invocation';
-  const kind = isolated ? '隔离显式调用' : '正文读取记录';
+  const kind = { isolated_invocation: '隔离显式调用', read: '工具读取 · 完整性未证',
+    partial_read: '限行或分段读取', body_read: '正文读取记录' }[b.method];
   const state = b.body === 'observed' ? '观察到正文' : '正文待证';
   return {
     host: b.host, title: `${b.host} · ${b.name ?? b.digest.slice(0, 12)}`, sub: kind,
     status: state, tags: ['body'], review: b.body !== 'observed', search: JSON.stringify(b),
     body: `<p class="notice">归档仅说明该次读取。没有同一真实任务中的调用与结果证据，不能推断日常使用、指令遵循或任务成功。</p>
-      ${facts([['来源', kind], ['技能', b.name ?? '无名称记录'], ['正文加载', state],
+      ${facts([['来源', kind], ['工作目录', b.cwd ?? '未记录'], ['技能', b.name ?? '无名称记录'], ['正文加载', state],
         ['任务使用', '未验证'], ['正文摘要', b.digest], ['文件摘要', b.source],
         ...(isolated ? [['隔离进程退出码', b.exit]] : [])])}`,
   };
@@ -142,7 +160,11 @@ export function renderHistoryHtml(history) {
       ${facts([['操作号', v.operation], ['生效回执', timestamp(v.activatedAt)], ['提交时间', timestamp(v.committedAt)],
         ['来源修订', v.revision], ['计划摘要', v.planHash], ['成员', names(v.members)]])}</details>`).join('')
       + `<pre>${html(JSON.stringify(history.unassigned, null, 2))}</pre>`,
-    STEPS: '', LIST_TITLE: '按 Agent 核对', LIST_HINT: '筛选命中任一次观测的记录。可搜索名称、操作号、修订或工作目录。',
+    STEPS: (history.changes.length ? '<h2>本地修改与登记版本</h2>' + history.changes.map(reviewCard).join('') : '')
+      + (history.coverage.some((r) => r.status)
+      ? `<section class="steps">${history.coverage.filter((r) => r.status).map((r) =>
+        `<div class="stat"><h2>${html(r.host)}</h2><p>${html(r.note)}</p></div>`).join('')}</section>` : ''),
+    LIST_TITLE: '按 Agent 核对', LIST_HINT: '筛选命中任一次观测的记录。可搜索名称、操作号、修订或工作目录。',
     ALL_LABEL: '全部记录', GAP_LABEL: '全部结果',
     GAP_OPTIONS: Object.entries(label).map(([k, v]) =>
       `<option value="${k}">${v} · ${cards.filter((r) => r.tags.includes(k)).length}</option>`).join(''),
@@ -156,7 +178,7 @@ export function renderHistoryHtml(history) {
     ENTRY_DETAILS: cards.map((r, i) => `<details class="entry-detail" id="entry-${i}" data-entry-detail>
       <summary>${html(r.title)} · ${r.status}</summary><div class="detail-body">${r.body}</div></details>`).join(''),
     EMPTY_HIDDEN: cards.length ? 'hidden' : '', DETAIL_EMPTY_HIDDEN: cards.length ? 'hidden' : '',
-    COLLECTOR_DETAILS: '', COLLECTION_DETAILS: '', RUNTIME_HINT: '补充清单中的历史备注独立于上述配置，不作为本次验证结果。',
+    COLLECTOR_DETAILS: '', COLLECTION_DETAILS: '', RUNTIME_HINT: '按工作目录统计工具事件。未见记录不表示未使用。其它历史备注不能作为本次验证结果。',
     RUNTIME: history.coverage.map((item) => `<section class="runtime-adapter"><h3>${html(item.host)}</h3>
       <p>${html(item.note ?? '仅登记')}</p></section>`).join('') || '<p>未提供补充宿主清单。</p>',
     FOOTER: 'skills-refiner.discovery-history.v1 · 仅核对历史，不修改配置、策略或安装。',

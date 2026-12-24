@@ -133,12 +133,49 @@ function skillCalls(events, source) {
   return [...calls.values()];
 }
 
-function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations) {
+function workspaceUsage(data, source, invocations, bodies, coverage) {
+  const { cwd, events } = data;
+  const hosts = ['opencode', 'cursor', 'codex', 'claude'];
+  check(data.schema === 'skills-refiner.workspace-usage.v1' && typeof cwd === 'string'
+    && cwd.startsWith('/') && cwd.length <= 4096 && Array.isArray(events) && events.length <= 16384
+    && data.coverage && typeof data.coverage === 'object', 'invalid_usage_scope');
+  const seen = new Set();
+  for (const row of events) {
+    const { host, name, id, kind, at, digest, completed = null } = row;
+    const call = host === 'claude' || host === 'opencode';
+    check(hosts.includes(host) && ['observed', 'partial'].includes(data.coverage[host])
+      && typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id) && !seen.has(id)
+      && typeof name === 'string' && /^[\w.:-]{1,128}$/u.test(name)
+      && (at === null || (typeof at === 'string' && Number.isFinite(Date.parse(at))))
+      && (call && kind !== 'requested'
+        ? typeof at === 'string' && typeof completed === 'string' && Date.parse(completed) >= Date.parse(at)
+        : completed === null)
+      && (call ? ['requested', 'invoked', 'failed'] : ['read', 'partial_read']).includes(kind)
+      && (digest === null ? call && (host === 'claude' || kind !== 'invoked')
+        : typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest)), 'invalid_usage_event');
+    seen.add(id);
+    if (call) {
+      invocations.push({ host, name, cwd, at, completed, source, id: `sha256:${id}`, usage: kind, digest });
+    } else {
+      bodies.push({ host, name, cwd, at, source, id, digest, method: kind, body: 'observed', usage: 'unverified' });
+    }
+  }
+  for (const [host, status] of Object.entries(data.coverage)) {
+    const rows = events.filter((r) => r.host === host);
+    const labels = { observed: '有记录', partial: '覆盖不完整', unavailable: '数据不可用', no_evidence: '未见可核对事件' };
+    check(hosts.includes(host) && Object.hasOwn(labels, status) && (status === 'partial'
+      || (status === 'observed') === Boolean(rows.length)), 'invalid_usage_coverage');
+    coverage.push({ host, source, cwd, status, events: rows.length,
+      note: `${labels[status]} · ${rows.length} 条 · ${cwd}` });
+  }
+}
+
+function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations, changes) {
   list(dir);
   const sums = new TextDecoder('utf-8', { fatal: true }).decode(read(join(dir, 'SHA256SUMS')));
   const selected = new Set();
   for (const line of sums.split(/\r?\n/u)) {
-    const match = /^([a-f0-9]{64})  ((?:(?:runtime|host)-(?:claude|codex|cursor)|[a-z0-9-]+-catalog|(?:pi|kilo|(?:claude|codex)-isolated)-body|claude-skill-events|hosts)\.json)$/u.exec(line);
+    const match = /^([a-f0-9]{64})  ((?:(?:runtime|host)-(?:claude|codex|cursor)|[a-z0-9-]+-catalog|(?:pi|kilo|(?:claude|codex)-isolated)-body|claude-skill-events|workspace-usage|[a-z0-9-]+-changes|hosts)\.json)$/u.exec(line);
     if (!match) continue;
     const [, hash, name] = match;
     check(!selected.has(name), 'duplicate_archive_record');
@@ -146,7 +183,27 @@ function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, 
     const bytes = read(join(dir, name));
     check(sha256(bytes) === `sha256:${hash}`, 'archive_hash_mismatch');
     const data = parseReport(bytes);
-    if (name === 'claude-skill-events.json') {
+    if (name.endsWith('-changes.json')) {
+      const release = releases.get(data.operation_id);
+      const digest = (v) => typeof v === 'string' && /^sha256:[0-9a-f]{64}$/u.test(v);
+      check(data.schema_version === 'skills-refiner.collection.changes.v1' && release?.state === 'COMMITTED'
+        && data.registered_revision === release.revision && data.collection_id === release.collection
+        && /^[a-f0-9]{40}$/u.test(data.head) && digest(data.package_digest) && digest(data.installed_digest)
+        && data.source_matches_install === (data.package_digest === data.installed_digest)
+        && ['aligned', 'reconcile_base', 'preserve_installed', 'review_draft', 'local_candidate',
+          'review_drift', 'review_upgrade'].includes(data.next)
+        && typeof data.package_dirty === 'boolean' && typeof data.remote_tracked === 'boolean'
+        && ['FILESYSTEM_READY', 'DRIFTED'].includes(data.controller_status) && data.mutation_occurred === false
+        && Array.isArray(data.rows) && data.rows.every((r) => typeof r.path === 'string' &&
+          ['conflict', 'installed_only', 'source_only', 'worktree_only', 'captured'].includes(r.kind)),
+      'invalid_change_review');
+      changes.push({ source: hash, collection: release.collection, revision: release.revision,
+        head: data.head, tracked: data.remote_tracked, dirty: data.package_dirty, state: data.controller_status,
+        next: data.next, installed: data.installed_digest, draft: data.package_digest,
+        rows: data.rows.map(({ path, kind }) => ({ path, kind })) });
+    } else if (name === 'workspace-usage.json') {
+      workspaceUsage(data, hash, invocations, bodies, coverage);
+    } else if (name === 'claude-skill-events.json') {
       invocations.push(...skillCalls(data, hash));
     } else if (name.endsWith('-body.json')) {
       bodies.push(...readBody(name, data, hash));
@@ -264,6 +321,7 @@ export function readHistoryInputs(home, directories = []) {
   const coverage = [];
   const bodies = [];
   const invocations = [];
-  for (const dir of new Set(directories)) readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations);
-  return { profiles, releases, evidence: [...byId.values()], archives, coverage, bodies, invocations };
+  const changes = [];
+  for (const dir of new Set(directories)) readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations, changes);
+  return { profiles, releases, evidence: [...byId.values()], archives, coverage, bodies, invocations, changes };
 }

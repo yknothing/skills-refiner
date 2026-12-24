@@ -236,6 +236,34 @@ test('Skill tool results must match the session, workspace, call and order', () 
     /contradictory_skill_events/u);
 });
 
+test('workspace tool events keep read ranges separate from native invocations', () => {
+  const read = { id: 'b'.repeat(64), host: 'cursor', name: 'example', kind: 'partial_read', at: null, digest: 'c'.repeat(64) };
+  const call = { ...read, host: 'opencode', id: 'd'.repeat(64), kind: 'invoked', at: time(2), completed: time(3) };
+  const doc = { schema: 'skills-refiner.workspace-usage.v1', cwd: '/work',
+    coverage: { cursor: 'observed', opencode: 'observed', codex: 'partial' }, events: [read, call] };
+  const run = () => replay('workspace-usage.json', doc);
+  const report = run();
+  assert.equal(report.invocations.length, 1);
+  assert.equal(report.bodies[0].usage, 'unverified');
+  assert.equal(report.operations.length, 0);
+  assert.match(renderHistoryHtml(report), /限行或分段读取/u);
+  assert.match(renderHistoryHtml(report), /覆盖不完整/u);
+  read.kind = 'invoked';
+  assert.throws(run, /invalid_usage_event/u);
+  read.kind = 'read';
+  call.completed = time(1);
+  assert.throws(run, /invalid_usage_event/u);
+  call.completed = time(3);
+  call.digest = null;
+  assert.throws(run, /invalid_usage_event/u);
+});
+
+test('unbound change reports cannot impersonate active releases', () => {
+  assert.throws(() => replay('demo-changes.json', {
+    schema_version: 'skills-refiner.collection.changes.v1', operation_id: 'unknown',
+  }), /invalid_change_review/u);
+});
+
 test('read-only CLI is exclusive and the no-script page escapes hostile historical values', () => {
   for (const args of [['--share'], ['--copy-cwd'], ['--agents', 'all'], ['--evidence-dir'], ['--html', '--json']]) {
     assert.throws(() => parseArgv(['--history-local', ...args]));
