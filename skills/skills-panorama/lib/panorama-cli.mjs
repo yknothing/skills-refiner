@@ -49,6 +49,7 @@ function printHelp() {
   --skip-provenance-tree  转发给 skill-scan（默认开启）
   --no-skip-provenance-tree  关闭上述加速
   --governance      核对所有已发现入口和技能目录的文件摘要
+  --compare-local BEFORE AFTER [--html]  仅比较同一机器的两份私有报告，按时间先后，输出到 stdout
   --baseline <file> 与保留的全景 JSON 基线比较，自动启用 --governance
   --selection-policy <file> 按 Agent、名称、物理路径和目录摘要核对本地选择
   --observed-catalog <file> 配合选择策略读取独立采集的宿主目录
@@ -76,6 +77,14 @@ export function parseArgv(argv) {
     hygieneRoot: null,
     help: false,
   };
+  if (argv.includes('--compare-local')) {
+    const [flag, before, after, format] = argv;
+    if (flag !== '--compare-local' || !before || !after || before.startsWith('-') || after.startsWith('-')
+        || argv.length > 4 || (format !== undefined && !['--html', '--json', '--stdout-only'].includes(format))) {
+      throw new Error('离线比较只接受 --compare-local BEFORE AFTER [--html]，不可与采集或分享选项混用');
+    }
+    return { ...options, stdoutOnly: true, reports: [resolve(before), resolve(after)], html: format === '--html' };
+  }
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     switch (token) {
@@ -224,6 +233,26 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
   if (options.help) {
     printHelp();
     return EXIT_CODES.ok;
+  }
+
+  if (options.reports) {
+    try {
+      const { readComparison } = await import('./panorama-compare.mjs');
+      const result = readComparison(...options.reports);
+      const output = options.html
+        ? (await import('./panorama-html.mjs')).renderComparisonHtml(result)
+        : JSON.stringify(result.comparison, null, 2);
+      process.stdout.write(output + '\n');
+      if (result.reports.some((d) => d.collectors.status !== 'COMPLETE' || d.governance?.complete === false)) {
+        process.stderr.write('[DEGRADED] 报告不完整，仅供局部核对。\n');
+        return EXIT_CODES.collectorFailed;
+      }
+      return EXIT_CODES.ok;
+    } catch (error) {
+      const reason = /^[a-z0-9_]+$/u.test(error.message) ? error.message : 'invalid_input';
+      process.stderr.write(`[ERROR] 无法比较两份本地报告 (${reason})。请核对格式、来源与先后顺序。\n`);
+      return EXIT_CODES.invalid;
+    }
   }
 
   const home = resolve(process.env.HOME ?? '');

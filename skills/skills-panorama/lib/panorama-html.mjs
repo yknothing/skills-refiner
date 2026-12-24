@@ -167,11 +167,22 @@ export function renderPanoramaHtml(doc, options = {}) {
     throw new TypeError('HTML report requires a panorama document with entries, agents and summary');
   }
   const complete = doc.collectors?.status === 'COMPLETE';
-  const css = template.match(/<style>([\s\S]*?)<\/style>/u)[1];
-  const javascript = template.match(/<script>([\s\S]*?)<\/script>/u)[1];
-  const csp = `default-src 'none'; script-src 'sha256-${hash(javascript)}'; style-src 'sha256-${hash(css)}'; connect-src 'none'; base-uri 'none'; form-action 'none'`;
-  const values = {
-    CSP: html(csp),
+  return fillTemplate({
+    HEADING: '技能概览',
+    SUBTITLE: '查看技能来源、安装状态和检查结果。',
+    SCOPE_LABEL: '按目录和链接状态统计',
+    LIST_TITLE: '技能列表',
+    LIST_HINT: '选择技能查看来源、路径和检查详情。',
+    ALL_LABEL: '全部技能',
+    GAP_LABEL: '全部目录和链接状态',
+    RUNTIME_HINT: '分别检查文件、部署配置、技能发现、内容读取、技能选择和上下文占用。',
+    EXTRA_FILTER: '',
+    STEPS: `    <section class="steps" aria-label="问题定位、修复与结果验证">
+      <div class="step"><strong>01 · 问题定位</strong><p>确认技能路径和检查范围，核实扫描结果中需要处理的问题。</p></div>
+      <div class="step"><strong>02 · 修复与优化</strong><p>确定修改内容和预期结果，使用对应工具执行。</p></div>
+      <div class="step"><strong>03 · 结果验证</strong><p>按原范围重新检查，确认问题已解决，并检查相关功能是否正常。</p></div>
+    </section>
+`,
     TITLE: html(doc.title_zh ?? '技能概览'),
     SNAPSHOT_LABEL: html(options.snapshotLabel ?? timestamp(doc.generated_at)),
     STAMP: `检查范围：${html(doc.agents.map((agent) => agent.label_zh ?? agent.id).join(' / ') || '未指定 Agent')}`,
@@ -197,9 +208,167 @@ export function renderPanoramaHtml(doc, options = {}) {
     ])}</section>`).join('') || '<p class="muted">尚未记录 Agent 中的实际运行结果。</p>',
     FOOTER: `报告 ID：${html(doc.generation_id)} · 模板：panorama-report.v1<br>本报告只展示检查结果。继续检查和修复可使用 skill-hygiene。页面数据与同一报告 ID 的 JSON 一致。`,
     REPORT_JSON: scriptJson(doc),
-  };
+  });
+}
+
+function fillTemplate(values) {
+  const css = template.match(/<style>([\s\S]*?)<\/style>/u)[1];
+  const javascript = template.match(/<script>([\s\S]*?)<\/script>/u)[1];
+  const csp = `default-src 'none'; script-src 'sha256-${hash(javascript)}'; style-src 'sha256-${hash(css)}'; connect-src 'none'; base-uri 'none'; form-action 'none'`;
+  values.CSP = html(csp);
   return template.replace(/\{\{([A-Z_]+)\}\}/gu, (_, key) => {
     if (!(key in values)) throw new Error(`Unknown report template slot: ${key}`);
     return values[key];
+  });
+}
+
+// Inputs are paired only inside readComparison. Never dereference user-supplied
+// report pointers or include entire raw reports in the output.
+const axes = { body: '正文', tree: '成员树', revision: '来源修订' };
+const states = { same: '相同', different: '不同', unknown: '不可比' };
+const categories = new Map([
+  ['retired', ['已退役', '保留退役决定，不恢复旧入口。']],
+  ['source', ['来源变化', '确认管理者与来源。不能跨来源比较成员树和修订。']],
+  ['body', ['正文不同', '检查内容差异，按实际使用的宿主复核加载与路由。']],
+  ['tree', ['成员树不同', '检查脚本、资源和依赖，核对部署物口径。']],
+  ['path', ['入口变化', '核对共同宿主的专属投影和原生目录。路径变化不能证明加载变化。']],
+  ['revision', ['仅修订不同', '保留版本历史，另查集合共享资源。']],
+  ['unknown', ['证据不足', '回看原报告的目标、摘要和来源，保留本地差异。']],
+  ['one', ['单侧观察', '检查两次采集范围和同名其他目标，不能据此推断安装或删除。']],
+  ['match', ['可比项相同', '保持原证据期限。历史记录不能证明当前可用。']],
+]);
+
+function comparisonGroups({ comparison, reports }) {
+  const retired = new Set((reports[1].managed_collections ?? [])
+    .filter((c) => c.status === 'RETIRED').map((c) => c.collection_id));
+  const locations = new Map(reports.flatMap((doc) => doc.agents.map((a) => [a.location, a.id])));
+  // A retargeted projection spans two one-sided target rows. Compare the
+  // name-level projections, then attach the evidence only to affected targets.
+  const byName = reports.map((doc) => {
+    const index = new Map();
+    for (const entry of doc.entries) {
+      const name = entry.identity.name;
+      index.set(name, index.has(name) ? null : entry.projected);
+    }
+    return index;
+  });
+  const grouped = new Map();
+  for (const row of comparison.rows) {
+    const sides = [row.left, row.right].map((side, i) => {
+      if (!side) return null;
+      const [, , entryIndex, , , variantIndex] = side.ref.split('/');
+      const entry = reports[i].entries[entryIndex];
+      const variant = entry.identity.variants[variantIndex];
+      const paths = variant.observed_paths ?? [];
+      const agents = (variant.observed_locations ?? []).map((location) => locations.get(location)).filter(Boolean);
+      return { variant, paths, agents, side };
+    });
+    const path = (sides[0] ?? sides[1]).variant.canonical_target;
+    const projections = [];
+    for (const id of comparison.commonAgents) {
+      const observed = byName.map((index) => index.get(row.name)?.[id]);
+      if (observed.some((o) => typeof o?.present !== 'boolean')) continue;
+      if (!observed.some((o) => o.present && o.canonical_target === path)) continue;
+      const [a, b] = observed.map((o) => o.present ? o.canonical_target : '未见专属入口');
+      if (a && b && a !== b) projections.push(`${id} · ${a} → ${b}`);
+    }
+    const { left, right, delta } = row;
+    const tags = [];
+    if (sides.some((s) => s?.variant.collection_id && retired.has(s.variant.collection_id))) tags.push('retired');
+    if (!left || !right) tags.push('one');
+    else {
+      if (left.origin !== right.origin) tags.push('source');
+      if (delta.body === 'different') tags.push('body');
+      if (delta.tree === 'different') tags.push('tree');
+      if (delta.body === 'same' && delta.tree === 'same' && delta.revision === 'different') tags.push('revision');
+      if (delta.body === 'unknown' || (left.origin && delta.tree === 'unknown')) tags.push('unknown');
+    }
+    if (projections.length) tags.push('path');
+    if (!tags.length) tags.push('match');
+    if (!grouped.has(path)) grouped.set(path, { path, members: [], tags: new Set(), agents: new Set() });
+    const group = grouped.get(path);
+    for (const tag of tags) group.tags.add(tag);
+    for (const s of sides) for (const id of s?.agents ?? []) group.agents.add(id);
+    group.members.push({ row, sides, projections, tags });
+  }
+  const rank = (g) => [...categories.keys()].findIndex((k) => g.tags.has(k));
+  return [...grouped.values()].sort((a, b) => rank(a) - rank(b));
+}
+
+function comparisonDetail({ row, sides, projections, tags }) {
+  const evidence = sides.map((s, i) => {
+    const title = i ? '后一次' : '基线';
+    if (!s) return `<section class="variant"><h3>${title}</h3>本次未观察到此名称与目标。</section>`;
+    const { side, variant: v } = s;
+    return `<section class="variant"><h3>${title}</h3>${facts([
+      ['来源', v.repository_id || '未记录仓库'], ['集合', v.collection_id || '未登记'],
+      ['证据级别', side.level], ['版本声明', v.declared_version ?? '未声明'],
+      ['修订', side.revision], ['入口位置', s.agents.join('、') || '未关联宿主'],
+    ])}<details class="evidence"><summary>入口路径、内容摘要与原始记录</summary>
+    ${facts([['来源路径', v.source_path], ['入口', s.paths.join('\n') || '未记录'],
+      ['正文', side.body], ['成员树', side.tree], ['原始记录', side.ref]])}</details></section>`;
+  }).join('');
+  return `<h3>${html(row.name)}</h3><div class="fact">${facts(Object.entries(axes).map(([k, label]) =>
+    [label, states[row.delta[k]]]))}</div>
+    ${projections.map((p) => `<p>${html(p)}</p>`).join('')}
+    ${tags.map((k) => `<p class="small">${categories.get(k)[1]}</p>`).join('')}
+    <div class="runtime-grid">${evidence}</div>`;
+}
+
+export function renderComparisonHtml(result) {
+  const { comparison, reports } = result;
+  const { before, after, commonAgents, rows } = comparison;
+  const groups = comparisonGroups(result);
+  const shared = rows.filter((r) => r.left && r.right);
+  const count = (fn) => shared.filter(({ delta }) => fn(delta)).length;
+  const limited = reports.some((d) => d.collectors.status !== 'COMPLETE' || d.governance?.complete === false);
+  const scope = [before, after].map((frame, i) =>
+    `<h3>${i ? '后一次' : '基线'} · ${timestamp(frame.at)}</h3>${facts([
+      ['报告 ID', frame.generation], ['采集', frame.collector], ['在场 Agent', frame.agents.join('、') || '无'],
+      ['文件摘要', frame.report],
+    ])}`).join('');
+  const runtime = reports.map((doc, i) => `<section class="runtime-adapter"><h3>${i ? '后一次' : '基线'}</h3>
+    ${Object.entries(doc.runtime_truth_matrix?.adapters ?? {}).map(([id, t]) =>
+      `<h3>${html(id)}</h3>${facts([['目录', t.catalog?.result], ['证据状态', t.catalog?.evidence_status],
+        ['观测时间', timestamp(t.catalog?.observed_at)], ['失效原因', t.catalog?.invalidation_reason],
+        ['正文', t.body?.result], ['路由', t.route?.result]])}`).join('') || '未记录宿主证据'}</section>`).join('');
+  const links = groups.map((g, i) => {
+    const names = g.members.map((m) => m.row.name).join('、');
+    const review = [...g.tags].some((k) => !['match', 'revision', 'retired'].includes(k));
+    const terms = g.members.flatMap((m) => m.sides.flatMap((s) => s
+      ? [s.variant.repository_id, s.variant.collection_id, ...s.paths] : []));
+    const labels = [...g.tags].map((k) => categories.get(k)[0]).join(' · ');
+    return `<li><a class="entry-link" data-entry-link data-review="${review}" data-gap="${[...g.tags].join(' ')}"
+      data-agents="${html(JSON.stringify([...g.agents]))}" data-search="${html([names, g.path, ...g.agents, ...terms].join(' '))}"
+      href="#entry-${i}"><span class="entry-line"><span class="entry-name">${html(names)}</span>
+      <span class="tag${review ? ' review' : ''}">${labels}</span></span><span class="entry-context">${html(g.path)}</span></a></li>`;
+  }).join('');
+  const detail = groups.map((g, i) =>
+    `<details class="entry-detail" id="entry-${i}" data-entry-detail><summary>${html(g.members.map((m) => m.row.name).join('、'))}</summary>
+      <div class="detail-body"><strong>实际目标</strong><p><code>${html(g.path)}</code></p>
+      ${g.members.map(comparisonDetail).join('')}</div></details>`).join('');
+  const available = [...new Set(groups.flatMap((g) => [...g.agents]))].sort();
+  return fillTemplate({
+    TITLE: '技能全景 · 与基线比较', HEADING: '与基线比较', SUBTITLE: `${timestamp(before.at)} → ${timestamp(after.at)}`,
+    SNAPSHOT_LABEL: '私有 · 离线比较', STAMP: `共同 Agent · ${html(commonAgents.join('、') || '无')}`,
+    STATS: [
+      [shared.length, '共同名称与目标'], [count((d) => d.body === 'different'), '正文不同'],
+      [count((d) => d.body === 'same' && d.tree === 'different'), '正文相同，成员树不同'],
+      [count((d) => d.body === 'same' && d.tree === 'same' && d.revision === 'different'), '仅来源修订不同'],
+      [rows.length - shared.length, '单侧观察'],
+    ].map(([n, label]) => `<div class="stat"><strong>${n}</strong><span>${label}</span></div>`).join(''),
+    NOTICE: `<p class="notice${limited ? ' warning' : ''}">${limited ? '采集不完整，仅列出已观察事实。' : ''}在场 Agent ${before.agents.length} → ${after.agents.length}。仅比较共同目标的已知字段。单侧记录不能证明安装或删除，路径不能证明实际加载。</p>`,
+    SCOPE_LABEL: '查看两次采集范围、报告 ID 与摘要', GAP_COUNTS: scope,
+    STEPS: '', LIST_TITLE: '按实际目标查看', LIST_HINT: '同一目标的入口合并展示。可搜索名称、仓库、路径或 Agent。',
+    ALL_LABEL: '全部目标', GAP_LABEL: '全部变化类型',
+    GAP_OPTIONS: [...categories].map(([k, [label]]) =>
+      `<option value="${k}">${label} · ${groups.filter((g) => g.tags.has(k)).length}</option>`).join(''),
+    EXTRA_FILTER: `<select id="host" aria-label="按入口所属 Agent 筛选"><option value="">全部入口</option>${available.map((a) =>
+      `<option value="${html(a)}">${html(a)}</option>`).join('')}</select>`,
+    RESULT: `显示 ${groups.length} / ${groups.length} 条 · 全部目标`,
+    ENTRY_LINKS: links, ENTRY_DETAILS: detail, EMPTY_HIDDEN: groups.length ? 'hidden' : '',
+    DETAIL_EMPTY_HIDDEN: groups.length ? 'hidden' : '', COLLECTOR_DETAILS: '', COLLECTION_DETAILS: '',
+    RUNTIME: runtime, RUNTIME_HINT: '以下为两份报告当时记录的证据。没有重新运行宿主，也不代表当前状态。',
+    FOOTER: 'panorama-comparison.v1 · 仅供本机复核。来源不明或存在本地修改时，保留现状。', REPORT_JSON: scriptJson(comparison),
   });
 }

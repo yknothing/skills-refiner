@@ -78,6 +78,7 @@ function observation(bytes) {
     generation: doc.generation_id, at: timestamp(doc.generated_at), report: sha(bytes),
     collector: doc.collectors.status, agents: agents.sort(compareText), build: null,
   };
+  requireFact(ids.size <= 512, 'agent_scope_limit');
   const entries = new Map();
   let paths = 0;
   for (const [i, entry] of doc.entries.entries()) {
@@ -91,6 +92,11 @@ function observation(bytes) {
         && Array.isArray(v.canonical_targets) && v.canonical_targets.length === 1 && v.canonical_targets[0] === path,
       'ambiguous_or_invalid_target');
       requireFact(++paths <= 50_000, 'comparison_row_limit');
+      for (const values of [v.observed_paths, v.observed_locations]) {
+        requireFact(values == null || (Array.isArray(values) && values.length <= 4096
+          && values.every((value) => typeof value === 'string' && value.length <= 8192)),
+        'invalid_observed_locations');
+      }
       const name = identity.name;
       const target = sha(path);
       const key = `${name}\0${target}`;

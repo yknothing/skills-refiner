@@ -55,6 +55,26 @@ JSON 是契约权威；Markdown 和 HTML 给人读，三者携带同一 `generat
 
 若任一收集器未完整成功，CLI 仍会在事实可解析时生成报告，但写明 `collectors.status: DEGRADED`、保留结构化 blocker，并以退出码 `3` 结束。调用方不得把“报告已生成”误当成“收集完整”。
 
+## 离线比较已有全景
+
+用户已提供同一机器、同一用户路径域的两份私有全景 JSON 时，优先直接比较。
+先确认来源和规范化口径一致，跨机器、脱敏副本或来源不明时不要自动关联。
+使用当前仓库的入口或确认已包含此功能的安装版本。需要 Node 24。
+
+```bash
+bash skills/skills-panorama/bin/skill-panorama.sh --compare-local BEFORE.json AFTER.json
+(umask 077 && set -C && bash skills/skills-panorama/bin/skill-panorama.sh --compare-local BEFORE.json AFTER.json --html > comparison.html)
+```
+
+按时间先后提供两份 `skills-refiner.panorama.v2`。只读这两个输入，不调用采集器，
+不写 `latest.*` 或配置。默认向 stdout 输出 [比较契约](references/comparison.schema.json)，
+`--html` 输出含真实路径的私有交互页面。示例的重定向仅用于私有目录的新文件。
+不要重定向到输入文件、共享目录或仓库。退出 0 表示完成比较，2 表示输入无效，
+3 表示证据降级。单侧观察不能判定删除，重复目标或不能唯一对齐的变体需回看原报告。
+按名称和实际目标对照，分开解释正文、同源成员树及来源修订。没有来源证明时，
+树和修订保持未知。一个目标可能关联多个入口，投影改指向要同时检查新旧目标。
+宿主证据仅代表报告记录的时间和环境，不代表当前加载、写入授权或交接成功。
+
 ## 比较全局来源与版本
 
 使用 Node 24 配合 `--governance --stdout-only` 生成一次私有 JSON 观察。指定

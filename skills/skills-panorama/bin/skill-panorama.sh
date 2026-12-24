@@ -34,6 +34,9 @@ print_help() {
                  [--governance] [--baseline FILE] [--magpie-library FILE] [--supplement FILE]
                  [--stdout-only] [--share] [--copy-cwd] [--help]
 
+  skill-panorama --compare-local BEFORE.json AFTER.json [--html]
+
+离线比较同一台机器、同一路径范围的两份私有报告。仅写标准输出，默认 JSON。
 详见: skills/skills-panorama/SKILL.md
 EOF
 }

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { renderComparisonHtml } from '../lib/panorama-html.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -115,4 +116,40 @@ test('bounded input refuses links, directories and oversized files', () => {
     truncateSync(a, 64 * 1024 * 1024 + 1);
     assert.throws(() => readComparison(a, b), /file_limit/u);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('offline page binds both sides, groups targets and escapes untrusted fields', () => {
+  const hostile = '</script><img src=x> {{TITLE}}';
+  const old = doc(1, [entry('one', '/shared'), entry('two', '/shared'), entry('other', '/old')]);
+  const next = doc(2, [entry('other', '/new'), entry('one', '/shared', { resolved_revision: 'v2' }),
+    entry('two', '/shared', { observed_paths: [hostile], observed_locations: ['.test'] })]);
+  next.agents[0].location = '.test';
+  old.entries[2].projected = { a: { present: true, canonical_target: '/old' } };
+  next.entries[0].projected = { a: { present: true, canonical_target: '/new' } };
+  next.collectors.status = 'DEGRADED';
+  const paired = compareReports(bytes(old), bytes(next));
+  const output = renderComparisonHtml(paired);
+  assert.equal((output.match(/data-entry-link /gu) ?? []).length, 3);
+  assert.equal((output.match(/data-entry-detail>/gu) ?? []).length, 3);
+  assert.match(output, /one、two/u);
+  assert.match(output, /仅修订不同/u);
+  assert.equal((output.match(/a · \/old → \/new/gu) ?? []).length, 2);
+  assert.match(output, /入口变化 · 2/u);
+  assert.match(output, /采集不完整/u);
+  assert.match(output, /&lt;img src=x&gt; \{\{TITLE\}\}/u);
+  assert.doesNotMatch(output, /<img|unsafe-inline/u);
+  assert.match(output, /data-agents="\[&quot;a&quot;\]"/u);
+  assert.deepEqual(JSON.parse(output.match(/id="report-data" type="application\/json">([\s\S]*?)<\/script>/u)[1]),
+    paired.comparison);
+});
+
+test('retired collections and stale host observations remain distinct from installation evidence', () => {
+  const next = doc(2, []);
+  next.managed_collections = [{ collection_id: 'set', status: 'RETIRED' }];
+  next.runtime_truth_matrix = { adapters: { a: { catalog: { evidence_status: 'STALE' } } } };
+  const page = renderComparisonHtml(compareReports(bytes(doc(1)), bytes(next)));
+  assert.match(page, /已退役 · 单侧观察/u);
+  assert.match(page, /不恢复旧入口/u);
+  assert.match(page, /STALE/u);
+  assert.match(page, /本次未观察到此名称与目标/u);
 });

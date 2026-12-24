@@ -312,5 +312,42 @@ assert_json_variable "large stdout-only JSON is complete" LARGE_STDOUT_JSON \
   'if(d.entries.length < 260) process.exit(1)'
 
 echo ""
+# Offline mode must never require a HOME, a live collector, or installation files.
+"$NODE24" --input-type=module - "$SANDBOX" <<'JS'
+import { writeFileSync } from 'node:fs';
+const root = process.argv[2];
+for (const day of [1, 2, 3]) {
+  const report = {
+    schema_version: 'skills-refiner.panorama.v2', generation_id: 'case-' + day,
+    generated_at: '2026-01-0' + day + 'T00:00:00Z', agents: [], entries: [],
+    collectors: { status: day === 3 ? 'DEGRADED' : 'COMPLETE' },
+  };
+  writeFileSync(root + '/report-' + day + '.json', JSON.stringify(report));
+}
+JS
+earlier="$SANDBOX/report-1.json"
+later="$SANDBOX/report-2.json"
+compare_offline() {
+  HOME="$SANDBOX/no-home" "$PANORAMA_BIN" --compare-local "$@"
+}
+offline=$(compare_offline "$earlier" "$later")
+assert_eq "offline comparison exit" 0 "$?"
+assert_json_variable "offline comparison contract" offline \
+  'if (d.schema !== "panorama-comparison.v1" || d.rows.length) process.exit(1)'
+page=$(compare_offline "$earlier" "$later" --html)
+assert_eq "offline HTML exit" 0 "$?"
+assert_true "offline HTML without collectors" grep -q '与基线比较' <<< "$page"
+offline=$(compare_offline "$earlier" "$SANDBOX/report-3.json" 2>/dev/null)
+assert_eq "partial data stays degraded" 3 "$?"
+assert_json_variable "partial comparison remains inspectable" offline \
+  'if (d.after.collector !== "DEGRADED") process.exit(1)'
+for flag in --share --baseline --governance --copy-cwd --yes --agents; do
+  compare_offline "$earlier" "$later" "$flag" >/dev/null 2>&1
+  assert_eq "reject mixed mode $flag" 2 "$?"
+done
+compare_offline "$later" "$earlier" >/dev/null 2>&1
+assert_eq "reject reversed generations" 2 "$?"
+assert_true "offline mode does not create HOME" test ! -e "$SANDBOX/no-home"
+
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]
