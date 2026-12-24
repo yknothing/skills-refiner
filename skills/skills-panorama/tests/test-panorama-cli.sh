@@ -334,6 +334,10 @@ offline=$(compare_offline "$earlier" "$later")
 assert_eq "offline comparison exit" 0 "$?"
 assert_json_variable "offline comparison contract" offline \
   'if (d.schema !== "panorama-comparison.v1" || d.rows.length) process.exit(1)'
+ln -s "$SCRIPT_DIR" "$SANDBOX/linked-panorama"
+linked=$(HOME="$SANDBOX/no-home" "$SANDBOX/linked-panorama/bin/skill-panorama.sh" --compare-local "$earlier" "$later")
+assert_eq "symlinked launcher exit" 0 "$?"
+assert_eq "symlinked skill root preserves complete stdout" "$offline" "$linked"
 page=$(compare_offline "$earlier" "$later" --html)
 assert_eq "offline HTML exit" 0 "$?"
 assert_true "offline HTML without collectors" grep -q '与基线比较' <<< "$page"

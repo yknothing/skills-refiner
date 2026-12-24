@@ -5,7 +5,8 @@ set -o pipefail
 
 SCRIPT_PARENT="${BASH_SOURCE[0]%/*}"
 [ "$SCRIPT_PARENT" = "${BASH_SOURCE[0]}" ] && SCRIPT_PARENT=.
-SCRIPT_DIR="$(cd "$SCRIPT_PARENT" && pwd)"
+# Node resolves its entry module physically, including symlinked skill roots.
+SCRIPT_DIR="$(cd "$SCRIPT_PARENT" && pwd -P)" || exit 2
 LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 
 JSON_REQUESTED=false
