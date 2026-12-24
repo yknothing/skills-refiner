@@ -97,6 +97,30 @@ disposition. A missing historical receipt directory is not automatically a
 failure, and a receipt is never proof that an entity still exists. An active
 directory enters the mutation set only when repository, exact source path,
 receipt evidence, filesystem path, and plan-time digest jointly qualify it.
+### Better Skills upgrade routes
+
+For an existing generation, inspect the committed candidate with
+`collection changes better-skills --source <checkout> --json`. The optional
+`route_preflight` lists new and changed packaged members and the paths blocking
+them. It compares the committed tree even for a local candidate or dirty checkout.
+Draft preservation and remote tracking remain separate decisions. A tracked
+candidate otherwise ready to plan reports `review_routes` while blocked.
+
+Preflight inspects the shared flat root, detected Agent skill directories and
+known nested projections. A separate same-name copy can shadow a later revision
+even if its bytes currently match. A link must resolve to the exact member
+directory. For a new member, an existing direct absolute or canonical relative
+link to its future location is recognized. The controller never creates such
+links or moves existing copies. Do not stage dangling links in a live setup.
+Rehearse any relocation, link changes and restoration in an isolated home first.
+
+For changed `bs-prose-master`, `bs-goal-loop` and `bs-windows-health-audit`,
+existing Claude and Gemini skill roots require direct links. OpenCode can load
+the nested collection. A conflicting OpenCode override still blocks planning.
+The controller repeats this check before apply and under lock. Initial migration,
+repair, undo and retirement retain their own checks. A clear filesystem result
+does not prove native loading, downstream use or adoption.
+
 An unqualified same-name directory is preserved unless it occupies the required
 collection/exposure path. An unplanned receipt-owned name or a source-scoped
 receipt rewrite fails closed.

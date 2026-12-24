@@ -778,7 +778,7 @@ test('successor generation still binds content at an external preserved symlink 
   mkdirSync(externalTarget);
   writeFileSync(join(externalTarget, 'SKILL.md'), 'external preserved bytes\n');
   symlinkSync('../../external-preserved-skill', join(fixture.agentRoots[0], 'bs-prdefine'));
-  const sourceSkill = join(source, 'skills/bs-prdefine/SKILL.md');
+  const sourceSkill = join(source, 'skills/bs-ui-master/SKILL.md');
   writeFileSync(sourceSkill, `${readFileSync(sourceSkill, 'utf8')}\nSuccessor external generation.\n`);
   commitManagedSource(source, 'successor external generation');
   const successorPlan = compileManagedPlan({
@@ -811,14 +811,10 @@ test('successor generation does not treat a managed member descendant as the mem
   symlinkSync('../../.agents/skills/better-skills/bs-prdefine/references', collisionPath);
   writeFileSync(sourceReference, 'second descendant generation\n');
   commitManagedSource(source, 'member descendant successor generation');
-  const successorPlan = compileManagedPlan({
-    collectionId: 'better-skills', home: fixture.home, sourceRoot: source,
-    revision: managedRevision(source), now: '2026-07-20T02:00:00.000Z',
-  });
-  applyManagedPlan(successorPlan, successorPlan.plan_hash);
-  const status = statusManagedCollection({ collectionId: 'better-skills', home: fixture.home });
-  assert.equal(status.status, 'FILESYSTEM_READY', status.issues.join(', '));
-  assert.equal(status.management_attention.some(({ code }) => code === 'PRESERVED_COLLISION_SET_CHANGED'), true);
+  assert.throws(() => compileManagedPlan({
+    collectionId: 'better-skills', home: fixture.home, sourceRoot: source, revision: managedRevision(source),
+  }), { code: 'upgrade_route_conflict' });
+  assert.equal(readFileSync(join(collisionPath, 'detail.md'), 'utf8'), 'first descendant generation\n');
 });
 
 test('historical V2 profile remains interpretable and V2 to V4 undo restores the predecessor', (t) => {
@@ -877,7 +873,30 @@ test('historical V2 profile remains interpretable and V2 to V4 undo restores the
   assert.equal(undoManagedOperation({ home: fixture.home, operationId: first.operation_id, confirmation: first.operation_id }).status, 'RESTORED');
 });
 
-test('Better registry adds the Windows bundle, preserves unrelated copies and restores the fourteen-member plan', (t) => {
+test('equal bytes in an independent route still block a changed member', (t) => {
+  const { source, plan, fixture: { home, skillsRoot, agentRoots } } = planned(t);
+  applyManagedPlan(plan, plan.plan_hash);
+  const args = { collectionId: 'better-skills', sourceRoot: source, home };
+  const name = 'bs-goal-loop';
+  const target = join(plan.target.collection_root, name);
+  const file = join(source, 'skills', name, 'SKILL.md');
+  writeFileSync(file, readFileSync(file, 'utf8') + 'Updated instructions.');
+  commitManagedSource(source, 'revise goal loop');
+  symlinkSync(target, join(agentRoots[0], name));
+  const gemini = join(home, '.gemini/skills', name);
+  mkdirSync(dirname(gemini), { recursive: true });
+  cpSync(target, join(skillsRoot, name), { recursive: true });
+  const report = () => reviewManagedChanges(args).route_preflight;
+  assert.deepEqual(report().blockers.map((b) => b.reason), ['independent_copy', 'missing_direct_link']);
+  renameSync(join(skillsRoot, name), join(home, 'saved-goal'));
+  symlinkSync('../missing', gemini);
+  assert.equal(report().blockers[0].reason, 'unresolved_route');
+  unlinkSync(gemini);
+  symlinkSync(target, gemini);
+  assert.equal(report().status, 'clear');
+});
+
+test('Better registry blocks shadowing routes, rechecks before apply and restores the fourteen-member plan', (t) => {
   const { source, plan, fixture: { home, skillsRoot, agentRoots } } = planned(t);
   const args = { collectionId: 'better-skills', sourceRoot: source, home };
   const first = applyManagedPlan(plan, plan.plan_hash);
@@ -898,12 +917,38 @@ test('Better registry adds the Windows bundle, preserves unrelated copies and re
   assert.equal(draft.next, 'review_draft');
   assert.ok(draft.rows.some((r) => r.path === name + '/scripts/check.sh'));
   commitManagedSource(source, 'register Windows audit');
+  const review = reviewManagedChanges(args);
+  assert.equal(review.next, 'review_routes');
+  assert.deepEqual(review.route_preflight.members, [name]);
+  assert.deepEqual(review.route_preflight.blockers.map((b) => b.reason), ['independent_copy', 'missing_direct_link']);
+  const compile = () => compileManagedPlan({ ...args, revision: managedRevision(source) });
+  assert.throws(compile, { code: 'upgrade_route_conflict' });
+  assert.equal(readFileSync(join(separate, 'SKILL.md'), 'utf8'), 'independent copy');
+  const saved = join(home, 'saved-copy');
+  renameSync(separate, saved);
+  const direct = join(agentRoots[0], name);
+  const target = join(plan.target.collection_root, name);
+  symlinkSync(join(home, 'absent') + '/../.agents/skills/better-skills/' + name, direct);
+  assert.throws(compile, { code: 'upgrade_route_conflict' });
+  unlinkSync(direct);
+  symlinkSync(target, direct);
+  const nested = join(home, '.config/opencode/skills', name);
+  mkdirSync(dirname(nested), { recursive: true });
+  // OpenCode can load the nested collection without a direct link.
+  assert.equal(reviewManagedChanges(args).next, 'review_upgrade');
   const next = compileManagedPlan({ ...args, revision: managedRevision(source) });
   assert.equal(next.source.members.length, 15);
-  assert.equal(next.preserved_collisions.find((r) => r.path === separate).disposition, 'preserve');
+  assert.equal(next.preserved_collisions.find((r) => r.path === direct).disposition, 'preserve');
+  symlinkSync(saved, nested);
+  assert.throws(() => applyManagedPlan(next, next.plan_hash), { code: 'upgrade_route_conflict' });
+  assert.equal(statusManagedCollection(args).operation_id, first.operation_id);
+  assert.equal(readlinkSync(nested), saved);
+  unlinkSync(nested);
   const second = applyManagedPlan(next, next.plan_hash);
   const active = join(next.target.collection_root, name);
   assert.equal(statusManagedCollection(args).member_count, 15);
+  assert.equal(statusManagedCollection(args).management_attention.some((a) => a.code === 'PRESERVED_COLLISION_SET_CHANGED'), false);
+  assert.equal(readFileSync(join(direct, 'SKILL.md'), 'utf8'), readFileSync(join(active, 'SKILL.md'), 'utf8'));
   assert.equal(reviewManagedChanges(args).next, 'aligned');
   for (const root of agentRoots) {
     assert.equal(readFileSync(join(root, 'better-skills', name, 'scripts/check.sh'), 'utf8'), '#!/bin/sh\n');
@@ -930,7 +975,8 @@ test('Better registry adds the Windows bundle, preserves unrelated copies and re
   assert.equal(statusManagedCollection(args).operation_id, first.operation_id);
   assert.equal(statusManagedCollection(args).member_count, 14);
   assert.equal(existsSync(active), false);
-  assert.equal(readFileSync(join(separate, 'SKILL.md'), 'utf8'), 'independent copy');
+  assert.equal(readlinkSync(direct), target);
+  assert.equal(readFileSync(join(saved, 'SKILL.md'), 'utf8'), 'independent copy');
 });
 
 test('Better plans retain exact 12- and 13-member profiles when adding bs-goal-loop', (t) => {

@@ -141,7 +141,9 @@ def review(sources, blobs=None):
                 item.update(current)
             item.update(next=diff["next"], tracked=diff["remote_tracked"], package_dirty=diff["package_dirty"],
                         package_matches_install=diff["source_matches_install"])
-            if item["source_edits"] and item["next"] in ("aligned", "review_upgrade", "local_candidate"):
+            if "route_preflight" in diff:
+                item["route_preflight"] = diff["route_preflight"]
+            if item["source_edits"] and item["next"] in ("aligned", "review_upgrade", "review_routes", "local_candidate"):
                 item["next"] = "review_draft"
             changes[name] = dict(diff, next=item["next"], source_edit_count=len(item["source_edits"]))
         except (ValueError, OSError, subprocess.SubprocessError) as error:

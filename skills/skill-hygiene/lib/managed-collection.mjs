@@ -530,6 +530,53 @@ function projectionRoots(home, skillsRoot) {
     .filter(({ root }) => { try { const stat = lstatSync(root); return stat.isDirectory() && !stat.isSymbolicLink(); } catch { return false; } });
 }
 
+// A filesystem prerequisite only. A successful native load still needs separate evidence.
+function upgradeRoutes(active, members) {
+  const prior = new Map(active.source.members.map((m) => [m.name, m.tree_digest]));
+  const changed = members.filter((m) => prior.get(m.name) !== m.tree_digest).map((m) => m.name);
+  const blockers = [];
+  if (changed.length) {
+    const global = join(active.home, '.agents/skills');
+    const direct = new Set(['.claude/skills', '.gemini/skills']
+      .map((p) => join(active.home, p)));
+    const roots = new Set([global, ...projectionRoots(active.home, global).map((r) => r.root),
+      ...direct, ...NESTED_PROJECTIONS.map((p) => join(active.home, p))]);
+    for (const name of changed) {
+      const expected = join(active.target.collection_root, name);
+      const verified = ['bs-prose-master', 'bs-windows-health-audit', 'bs-goal-loop'].includes(name);
+      for (const root of roots) {
+        const path = join(root, name);
+        let reason;
+        try {
+          const stat = lstatSync(path, { throwIfNoEntry: false });
+          if (!stat) {
+            if (!verified || !direct.has(root) || !lstatSync(root, { throwIfNoEntry: false })) continue;
+            reason = 'missing_direct_link';
+          } else if (!stat.isSymbolicLink()) {
+            reason = 'independent_copy';
+          } else {
+            // Only an exact direct link can anticipate a member first created by this upgrade.
+            const raw = readlinkSync(path);
+            if (!prior.has(name) && [expected, relative(root, expected)].includes(raw)
+                && realpathSync(root) === root && !lstatSync(expected, { throwIfNoEntry: false })) continue;
+            if (realpathSync(path) === expected) continue;
+            reason = 'different_target';
+          }
+        } catch { reason = 'unresolved_route'; }
+        blockers.push({ name, path, expected, reason });
+      }
+    }
+  }
+  return { scope: 'filesystem_only', status: blockers.length ? 'blocked' : 'clear', members: changed, blockers };
+}
+
+function assertUpgradeRoutes(active, source) {
+  if (active?.collection_id !== 'better-skills') return;
+  const { blockers } = upgradeRoutes(active, source.members);
+  if (blockers.length) fail('upgrade_route_conflict',
+    `${blockers.length} conflicting skill routes, inspect collection changes before upgrading: ${blockers[0].path}`);
+}
+
 export function inspectManagedNameCollisions({ collectionId, home, excludePaths = new Set() }) {
   return inspectProfileCollisions({ collectionId, home, excludePaths, members: collectionSpec(collectionId).members });
 }
@@ -780,6 +827,7 @@ export function compileManagedPlan({ collectionId, home, sourceRoot, revision, n
   if (collectionId === 'better-skills' && activePlan?.source.members.length > source.members.length) {
     fail('registry_profile_reduction', 'use the reviewed undo flow to restore a smaller generation');
   }
+  assertUpgradeRoutes(activePlan, source);
   const predecessor = activePlan === null
     ? null
     : observeManagedPredecessor({ plan: activePlan, home, candidate: source });
@@ -1202,6 +1250,7 @@ function verifyInstalledAgainstPlan(plan) {
   if (plan.predecessor !== null) {
     const active = loadPlanFromControl(plan.home, plan.collection_id);
     if (active === null || active.plan_hash !== plan.predecessor.plan_hash || operationId(active) !== plan.predecessor.operation_id) fail('predecessor_drift', 'active generation changed after planning');
+    assertUpgradeRoutes(active, plan.source);
     if (canonicalJson(observeManagedPredecessor({
       plan: active,
       home: plan.home,
@@ -1363,10 +1412,15 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     const preserve = rows.some((r) => ['conflict', 'installed_only'].includes(r.kind));
     const registryBlocked = !headSpec || (collectionId === 'better-skills'
       && headSpec.members.length < plan.source.members.length);
+    const routes = collectionId === 'better-skills' && !registryBlocked
+      ? upgradeRoutes(plan, headSpec.members.map(({ name }) => ({
+        name, tree_digest: deployedTreeDigest(join(temp, 'committed', name)),
+      }))) : null;
     const next = ancestor !== plan.source.revision ? 'reconcile_base' : preserve ? 'preserve_installed'
       : dirty ? 'review_draft' : registryBlocked ? 'review_registry'
         : !tracked ? 'local_candidate'
-        : current.status === 'DRIFTED' ? 'review_drift' : head === plan.source.revision ? 'aligned' : 'review_upgrade';
+        : current.status === 'DRIFTED' ? 'review_drift' : head === plan.source.revision ? 'aligned'
+          : routes?.blockers.length ? 'review_routes' : 'review_upgrade';
     if (readGit('rev-parse', 'HEAD') !== head || loadPlanFromControl(home, collectionId)?.plan_hash !== plan.plan_hash
         || fingerprint(previewDraft('recheck')) !== draftDigest
         || fingerprint(fileInventory(plan.target.collection_root)) !== initial) {
@@ -1377,6 +1431,7 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
       operation_id: paths.id, registered_revision: plan.source.revision, head, ancestor,
       ...(collectionId === 'better-skills' && {
         head_registry_matches_profile: Boolean(headSpec),
+        ...(routes && { route_preflight: routes }),
       }),
       package_digest: draftDigest, installed_digest: fingerprint(installed),
       source_matches_install: draftDigest === fingerprint(installed),
@@ -1716,11 +1771,16 @@ function preservedCollisionSetsMatch(plan, observed, verifiedManagedMembers) {
     const current = observed[index];
     if (canonicalJson(current) === canonicalJson(expected)) return true;
     if (expected?.kind !== 'symlink' || current?.kind !== 'symlink'
-        || expected.target_status !== 'resolved' || current.target_status !== 'resolved'
+        || current.target_status !== 'resolved'
         || current.target_tree_digest !== verifiedManagedMembers.get(current.name)) return false;
     const digestNormalized = { ...current, target_tree_digest: expected.target_tree_digest };
-    if (canonicalJson(digestNormalized) !== canonicalJson(expected)) return false;
     const memberRoot = join(plan.target.collection_root, current.name);
+    if (expected.target_status === 'missing' && plan.collection_id === 'better-skills'
+        && plan.predecessor && [memberRoot, relative(dirname(current.path), memberRoot)].includes(current.raw_target)) {
+      digestNormalized.target_status = 'missing';
+      digestNormalized.resolved_target = null;
+    }
+    if (canonicalJson(digestNormalized) !== canonicalJson(expected)) return false;
     try {
       const stat = lstatSync(memberRoot);
       return stat.isDirectory() && !stat.isSymbolicLink()

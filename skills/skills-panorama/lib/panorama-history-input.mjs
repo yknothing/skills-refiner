@@ -201,7 +201,7 @@ function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, 
         && /^[a-f0-9]{40}$/u.test(data.head) && digest(data.package_digest) && digest(data.installed_digest)
         && data.source_matches_install === (data.package_digest === data.installed_digest)
         && ['aligned', 'reconcile_base', 'preserve_installed', 'review_draft', 'local_candidate',
-          'review_drift', 'review_upgrade', 'review_registry'].includes(data.next)
+          'review_drift', 'review_upgrade', 'review_routes', 'review_registry'].includes(data.next)
         && (data.source_edit_count === undefined || (Number.isSafeInteger(data.source_edit_count)
           && data.source_edit_count >= 0 && data.source_edit_count <= 512))
         && typeof data.package_dirty === 'boolean' && typeof data.remote_tracked === 'boolean'
