@@ -35,7 +35,7 @@ Run only when the user wants a retrospective check. Select the requested agents
 explicitly. The command does not start agents, alter skills or install hooks.
 
 ```bash
-python3 -IB skills/skill-debug/bin/skill-usage.py --agents codex cursor claude opencode
+python3 -IB skills/skill-debug/bin/skill-usage.py --agents codex cursor claude opencode droid
 ```
 
 This optional Python 3.10+ reader inspects local records for the exact launch
@@ -48,8 +48,16 @@ oversized or inconsistent. A missing observation says nothing about frequency.
 - OpenCode v2 requires a completed skill part, matching call and name, ordered
   times and an untruncated response envelope. Claude requires the same main
   session, directory and call ID with an explicit successful Skill result.
+- Factory Droid requires a main session with the matching ID and directory,
+  an ordered Skill request and result, and a closed activation with a matching
+  skill name and file or built-in locator. No file from that locator is opened.
 - Cursor pairs native Read blocks inside one workspace chat database. Codex
-  requires a successful, single parsed read from the same working directory.
+  defaults to a successful single parsed read from the same working directory.
+  With explicit --match-skill NAME (up to 16 names), a successful multi-command
+  result may count as a matched read only when its first command is a plain
+  absolute cat and the output starts with the entire named file currently at
+  ~/.agents/skills/NAME/SKILL.md. Linked files and directories are rejected.
+  This compares text only, without attributing a historical release.
   Reads only count returned SKILL.md text with a recognizable name. A range
   is partial. Even an unrestricted read does not prove full content or compliance.
 - A menu, keyword, quoted command or activation canary cannot prove invocation.

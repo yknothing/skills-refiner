@@ -103,6 +103,61 @@ class Usage(unittest.TestCase):
         self.assertCountEqual([r["kind"] for r in rows["events"]], ["requested", "invoked"])
         self.assertEqual(rows["coverage"]["opencode"], "unavailable")
 
+    def test_droid_binds_activation_to_main_session_name_and_result(self):
+        directory = self.home / ".factory/sessions" / str(self.cwd).replace("/", "-")
+        directory.mkdir(parents=True)
+        records = []
+        def message(role, block):
+            records.append(dict(type="message", seq=len(records), timestamp="2026-01-02T00:00:00.000Z",
+                                message=dict(role=role, content=[block])))
+
+        for i, (path, name) in enumerate([("/skills/demo/SKILL.md", "demo"), ("builtin:demo", "demo"),
+                                         ("builtin:other", "demo"), ("builtin:demo", "other"),
+                                         ("builtin:demo", "demo"), ("builtin:demo", "demo")]):
+            message("assistant", dict(type="tool_use", name="Skill", input=dict(skill="demo"), id=str(i)))
+            text = f'Skill "demo" is now active.\n\n<skill name="{name}" filePath="{path}">PRIVATE</skill>'
+            result = dict(type="tool_result", tool_use_id=str(i), content=text[:-8] if i == 4 else text)
+            if i == 5:
+                result["is_error"] = True
+            message("user", result)
+        for sid in ["main", "child"]:
+            header = dict(type="session_start", cwd=str(self.cwd), id=sid,
+                          callingSessionId="main" if sid == "child" else None)
+            (directory / (sid + ".jsonl")).write_text("\n".join(map(json.dumps, [header, *records])))
+        rows = self.run_cli("droid")["events"]
+        self.assertEqual([r["kind"] for r in rows], ["invoked"] * 2 + ["requested"] * 3 + ["failed"])
+        self.assertTrue(all(r["digest"] for r in rows[:2]))
+        message("user", result)
+        (directory / "main.jsonl").write_text("\n".join(map(json.dumps, [
+            dict(type="session_start", cwd=str(self.cwd), id="main"), *records])))
+        self.assertEqual(self.run_cli("droid", code=3)["events"], [])
+
+    def test_codex_mixed_output_requires_exact_opt_in_leading_file(self):
+        c = self.database(".codex/state_5.sqlite")
+        c.execute("create table threads(id,rollout_path,cwd,agent_role,updated_at)")
+        file = self.home / ".codex/sessions/log.jsonl"
+        file.parent.mkdir()
+        c.execute("insert into threads values (?,?,?,null,1)", ("PRIVATE", str(file), str(self.cwd)))
+        c.commit()
+        skill = self.home / ".agents/skills/demo/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        text = "---\nname: demo\n---\nPRIVATE\n"
+        skill.write_text(text)
+        events = [dict(type="session_meta", payload=dict(id="PRIVATE", cwd=str(self.cwd)))]
+        read = dict(type="read", path=str(skill), cmd="cat " + str(skill))
+        second = dict(type="search")
+        for i, (cmds, output) in enumerate([([read, second], text + "other"), ([read, second], text[:-1]),
+                                            ([second, read], text), ([dict(read, cmd="head"), second], text)]):
+            item = dict(type="CommandExecution", id=str(i), status="completed", cwd=str(self.cwd),
+                        parsed_cmd=cmds, exit_code=0, aggregated_output=output)
+            events.append(dict(type="event_msg", payload=dict(type="item_completed", item=item)))
+        file.write_text("\n".join(map(json.dumps, events)))
+        self.assertFalse(self.run_cli("codex")["events"])
+        rows = self.run_cli("codex", "--match-skill", "demo")["events"]
+        self.assertEqual([r["kind"] for r in rows], ["matched_read"])
+        self.assertEqual(rows[0]["digest"], hashlib.sha256(text.rstrip("\n").encode()).hexdigest())
+        self.assertFalse(self.run_cli("codex", "--match-skill", "../demo", code=3)["events"])
+
     def test_symlink_store_is_not_followed(self):
         (self.home / ".codex").mkdir()
         (self.home / ".codex/state_5.sqlite").symlink_to("/dev/null")

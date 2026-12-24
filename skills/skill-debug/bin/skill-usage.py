@@ -150,7 +150,19 @@ def lines(path):
             yield raw
 
 
-def codex(home, cwd):
+def codex(home, cwd, matches=()):
+    # Only load files named by the operator. Never open a path taken from a log.
+    references = {}
+    for name in sorted(set(matches)):
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", name) or len(references) >= 16:
+            raise ValueError("invalid reference")
+        path = checked(home / ".agents/skills" / name / "SKILL.md")
+        if path.stat().st_size > MAX_ITEM:
+            raise ValueError("reference limit")
+        text = path.read_bytes().decode()
+        if not text.startswith(f"---\nname: {name}\n") or "\n---\n" not in text[4:]:
+            raise ValueError("invalid reference header")
+        references[str(path)] = text
     with database(home / ".codex/state_5.sqlite") as conn:
         rows = conn.execute("""SELECT id,rollout_path FROM threads WHERE cwd=? AND agent_role IS NULL
                                ORDER BY updated_at DESC LIMIT 513""", (cwd,)).fetchall()
@@ -183,10 +195,17 @@ def codex(home, cwd):
             if item.get("type") != "CommandExecution" or item.get("cwd") not in (cwd, Path(cwd).as_uri()):
                 continue
             commands = item.get("parsed_cmd", [])
-            if item.get("status") != "completed" or item.get("exit_code") != 0 or len(commands) != 1:
+            if item.get("status") != "completed" or item.get("exit_code") != 0 or not commands:
                 continue
             cmd = commands[0]
-            if cmd.get("type") == "read":
+            if len(commands) > 1:
+                path, output = cmd.get("path"), item.get("aggregated_output")
+                expected = references.get(path)
+                if (expected and cmd.get("type") == "read" and cmd.get("cmd") == "cat " + path
+                        and isinstance(output, str) and output.startswith(expected)):
+                    yield event("codex", sid, item.get("id"), Path(path).parent.name,
+                                "matched_read", obj.get("timestamp"), expected)
+            elif cmd.get("type") == "read":
                 row = read_event("codex", sid, item.get("id"), cmd.get("path"), item.get("aggregated_output"),
                                  not cmd.get("cmd", "").startswith("cat "), obj.get("timestamp"))
                 if row:
@@ -234,15 +253,83 @@ def claude(home, cwd):
         yield from calls.values()
 
 
-READERS = {"opencode": opencode, "cursor": cursor, "codex": codex, "claude": claude}
+def droid_activation(text, name):
+    # The success flag is optional. Require a closed, name-bound activation.
+    start = f'Skill "{name}" is now active.\n\n<skill name="{name}" '
+    if not isinstance(text, str) or not text.startswith(start):
+        return False
+    opening, _, body = text[len(start):].partition(">")
+    location = opening.removeprefix('filePath="').removesuffix('"')
+    if opening != f'filePath="{location}"' or any(c in location for c in ('\x22', '\r', '\n')):
+        return False
+    valid = location == "builtin:" + name or (location.startswith("/") and location.endswith("/SKILL.md"))
+    return valid and body.rstrip().endswith("</skill>") and bool(body.rstrip().removesuffix("</skill>").strip())
 
 
-def collect(home, cwd, hosts):
+def droid(home, cwd):
+    root = home / ".factory/sessions" / cwd.replace("/", "-")
+    if not root.exists():
+        raise FileNotFoundError
+    if root.resolve() != root:
+        raise ValueError("unsafe directory")
+    files = sorted(root.glob("*.jsonl"))
+    if len(files) > MAX_FILES or sum(checked(p).stat().st_size for p in files) > MAX_BYTES:
+        raise ValueError("input limit")
+    for path in files:
+        stream = lines(path)
+        first = json.loads(next(stream, b"{}"))
+        if first.get("type") != "session_start" or first.get("id") != path.stem or first.get("cwd") != cwd:
+            raise ValueError("inconsistent session")
+        if first.get("callingSessionId") or first.get("callingToolUseId"):
+            continue
+        calls, results = {}, set()
+        for raw in stream:
+            if raw is None:
+                raise ValueError("line limit")
+            if b'tool_use' not in raw and b'tool_result' not in raw:
+                continue
+            obj = json.loads(raw)
+            if obj.get("type") != "message":
+                continue
+            message = obj["message"]
+            for block in message.get("content", []):
+                if not isinstance(block, dict):
+                    continue
+                role = (message.get("role"), block.get("type"))
+                if role == ("assistant", "tool_use") and block.get("name") == "Skill":
+                    call = block["id"]
+                    if not isinstance(call, str) or type(obj["seq"]) is not int:
+                        raise ValueError("invalid call")
+                    if call in calls or len(calls) >= 4096:
+                        raise ValueError("duplicate call")
+                    row = event("droid", path.stem, call, block["input"]["skill"], "requested", obj["timestamp"])
+                    calls[call] = (obj["seq"], row)
+                elif role == ("user", "tool_result") and block.get("tool_use_id") in calls:
+                    call = block["tool_use_id"]
+                    seq, row = calls[call]
+                    if (call in results or type(obj["seq"]) is not int or obj["seq"] <= seq
+                            or obj["timestamp"] < row["at"]):
+                        raise ValueError("ambiguous result")
+                    results.add(call)
+                    name, text = row["name"], block.get("content")
+                    if block.get("is_error") is True:
+                        row.update(kind="failed", completed=obj["timestamp"])
+                    elif block.get("is_error", False) is False and droid_activation(text, name):
+                        row.update(kind="invoked", completed=obj["timestamp"], digest=digest(text.rstrip("\n")))
+        for _, row in calls.values():
+            yield row
+
+
+READERS = {"droid": droid, "opencode": opencode, "cursor": cursor, "codex": codex, "claude": claude}
+
+
+def collect(home, cwd, hosts, matches=()):
     output = dict(schema="skills-refiner.workspace-usage.v1", cwd=cwd, coverage={}, events=[])
     for host in hosts:
         seen = {}
         try:
-            for row in READERS[host](home, cwd):
+            rows = codex(home, cwd, matches) if host == "codex" else READERS[host](home, cwd)
+            for row in rows:
                 if len(seen) >= 4096 or seen.setdefault(row["id"], row) != row:
                     raise ValueError("conflicting events")
             status = "observed" if seen else "no_evidence"
@@ -256,7 +343,11 @@ def collect(home, cwd, hosts):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agents", required=True, nargs="+", choices=READERS)
+    parser.add_argument("--match-skill", action="append", default=[], metavar="NAME",
+                        help="Match Codex leading cat output to a named local skill (repeatable)")
     args = parser.parse_args()
-    report = collect(Path.home(), os.getcwd(), sorted(set(args.agents)))
+    if args.match_skill and "codex" not in args.agents:
+        parser.error("--match-skill requires codex")
+    report = collect(Path.home(), os.getcwd(), sorted(set(args.agents)), args.match_skill)
     print(json.dumps(report, sort_keys=True))
     sys.exit(3 if set(report["coverage"].values()) & {"unavailable", "partial"} else 0)
