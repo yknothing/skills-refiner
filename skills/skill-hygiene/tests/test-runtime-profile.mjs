@@ -13,7 +13,7 @@ import { collectionSpec } from '../lib/collection-specs.mjs';
 import { buildManagedPlan } from '../lib/managed-collection-contract.mjs';
 import {
   applyRuntimeProfilePlan, compileRuntimeProfilePlan, recoverRuntimeProfile, statusRuntimeProfile,
-  undoRuntimeProfile,
+  undoRuntimeProfile, readRuntimeProfileReceipt,
 } from '../lib/runtime-profile.mjs';
 
 const MEMBERS = {
@@ -371,6 +371,14 @@ test('apply is confirmation-bound, preserves user config bytes, and undo restore
     assert.throws(() => applyRuntimeProfilePlan(compiled, `sha256:${'0'.repeat(64)}`, { candidateValidator }), /confirmation/);
     const applied = applyRuntimeProfilePlan(compiled, compiled.plan_hash, { candidateValidator });
     assert.equal(applied.status, 'DEPLOYMENT_READY');
+    const receipt = readRuntimeProfileReceipt(value.home, applied.operation_id);
+    assert.equal(receipt.active.plan_hash, compiled.plan_hash);
+    assert.equal(receipt.operation.state, 'COMMITTED');
+    const audit = join(applied.recovery_root, 'active.after.json');
+    const saved = readFileSync(audit);
+    writeFileSync(audit, Buffer.concat([saved, Buffer.from(' ')]));
+    assert.throws(() => readRuntimeProfileReceipt(value.home, applied.operation_id), { code: 'invalid_active_record' });
+    writeFileSync(audit, saved);
     const configured = readFileSync(join(value.home, '.codex', 'config.toml'), 'utf8');
     assert.ok(configured.startsWith(value.config));
     assert.match(configured, /pc-intake\/SKILL\.md/u);
@@ -381,6 +389,7 @@ test('apply is confirmation-bound, preserves user config bytes, and undo restore
     assert.deepEqual(readFileSync(join(value.home, '.cursor', 'skills', 'keep', 'SKILL.md')), value.cursorSentinel);
     const undone = undoRuntimeProfile({ home: value.home, operationId: applied.operation_id, confirmation: applied.operation_id });
     assert.equal(undone.status, 'RESTORED_PRESTATE');
+    assert.equal(readRuntimeProfileReceipt(value.home, applied.operation_id).active, null);
     assert.equal(readFileSync(join(value.home, '.codex', 'config.toml'), 'utf8'), value.config);
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-prdefine')));
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-uml-master')));

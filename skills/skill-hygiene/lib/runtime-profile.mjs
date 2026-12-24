@@ -579,6 +579,23 @@ function profilePaths(home, operationId = null) {
   };
 }
 
+// Replay the same deployment identity using the collection bindings in a saved probe.
+export function runtimeDeploymentDigest(profileId, policyDigest, collections, blockDigest, links) {
+  return sha256(canonicalJson({
+    profile_id: profileId,
+    policy_digest: policyDigest,
+    collections: collections.map((collection) => ({
+      collection_id: collection.collection_id,
+      operation_id: collection.operation_id,
+      index_digest: collection.index_digest,
+      member_set_digest: collection.member_set_digest,
+    })),
+    codex_managed_block_digest: blockDigest,
+    claude_links: links.map(({ collection_id, name, path, raw_target, target_directory }) => ({ collection_id, name, path, raw_target, target_directory })),
+    cursor_mutation_policy: 'observe_only_until_runtime_probe',
+  }));
+}
+
 export function compileRuntimeProfilePlan({
   home,
   policyPath = DEFAULT_RUNTIME_POLICY,
@@ -617,19 +634,8 @@ export function compileRuntimeProfilePlan({
     ? candidateValidator({ home: root, configBytes: configTarget, binding: codex, disabledPaths })
     : { validator: 'not_run', status: 'unverified', codex_version: null, observed_names_digest: null, managed_identity_conformant: false };
   if (validateCandidate && candidateValidation?.status !== 'pass') fail('candidate_validation_failed', 'Codex candidate validation did not pass');
-  const deploymentDigest = sha256(canonicalJson({
-    profile_id: loaded.policy.profile_id,
-    policy_digest: loaded.digest,
-    collections: codex.collections.map((collection) => ({
-      collection_id: collection.collection_id,
-      operation_id: collection.operation_id,
-      index_digest: collection.index_digest,
-      member_set_digest: collection.member_set_digest,
-    })),
-    codex_managed_block_digest: sha256(managedBlock),
-    claude_links: links.map(({ collection_id, name, path, raw_target, target_directory }) => ({ collection_id, name, path, raw_target, target_directory })),
-    cursor_mutation_policy: 'observe_only_until_runtime_probe',
-  }));
+  const deploymentDigest = runtimeDeploymentDigest(loaded.policy.profile_id, loaded.digest,
+    codex.collections, sha256(managedBlock), links);
   const plan = {
     schema_version: RUNTIME_PROFILE_SCHEMAS.plan,
     generated_at: new Date().toISOString(),
@@ -1413,6 +1419,27 @@ function loadOperation(home, requestedId, { allowPointerLag = false } = {}) {
   if (operationId(plan) !== requestedId) fail('invalid_operation', 'operation id does not match plan');
   const current = currentOperation(paths, plan, { allowPointerLag });
   return { paths, plan, operation: current.record, current };
+}
+
+// No live status check: that would substitute today's files for historical facts.
+export function readRuntimeProfileReceipt(home, id) {
+  const { plan, operation, paths } = loadOperation(normalizedHome(home), id);
+  if (plan.home !== home || new Date(plan.generated_at).toISOString() !== plan.generated_at) {
+    fail('invalid_profile_history', 'profile scope or time does not match');
+  }
+  if (operation.state !== 'COMMITTED') return { plan, operation, active: null };
+  const bytes = readPrivateFile(home, join(paths.operationRoot, 'active.after.json'), 'invalid_active_record');
+  const active = JSON.parse(decodeUtf8(bytes, 'active.after.json'));
+  if (operation.intent !== 'apply' || operation.active_transition?.staged?.digest !== sha256(bytes)
+      || !validActiveRecord(active) || active.managed_block_digest !== plan.codex.managed_block_digest
+      || ['operation_id', 'plan_hash', 'profile_id', 'policy_digest', 'deployment_digest']
+        .some((key) => active[key] !== plan[key])
+      || new Date(active.activated_at).toISOString() !== active.activated_at
+      || new Date(operation.updated_at).toISOString() !== operation.updated_at
+      || plan.generated_at > active.activated_at || active.activated_at > operation.updated_at) {
+    fail('invalid_active_record', 'profile publication does not match its committed journal');
+  }
+  return { plan, operation, active };
 }
 
 export function undoRuntimeProfile({ home, operationId: requestedId, confirmation, faultPhase = null }) {
