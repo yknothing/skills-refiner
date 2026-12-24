@@ -46,7 +46,11 @@ assert_true() {
 assert_json_variable() {
   local label="$1" variable_name="$2" javascript="$3"
   if printf '%s' "${!variable_name}" \
-      | "$NODE24" -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8'));${javascript}"; then
+      | "$NODE24" -e "
+        require('node:stream/consumers').json(process.stdin).then((d) => {
+          ${javascript}
+        }).catch((error) => { console.error(error.message); process.exitCode = 1; });
+      "; then
     echo -e "  ${GREEN}✓${NC} $label"
     PASS=$((PASS + 1))
   else
