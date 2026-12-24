@@ -16,7 +16,11 @@ ROW = re.compile(r"→ ([A-Za-z0-9_.:-]+(?: [A-Za-z0-9_.:-]+)*) \((user|project|
 BLOCK = re.compile(r"\b(trust|permission|allow|deny|approve|confirm|sign in|log in)\b", re.I)
 
 
-def read_frame(fd, marker, deadline):
+class PromptBlocked(Exception):
+    pass
+
+
+def read_frame(fd, marker, deadline, guard=False):
     data = bytearray()
     while len(data) < 256 * 1024:
         left = deadline - time.monotonic()
@@ -27,18 +31,22 @@ def read_frame(fd, marker, deadline):
             raise ValueError
         data.extend(chunk)
         text = CSI.sub(b"", data).decode(errors="replace")
+        # These screens never emit the expected marker. Stop before sending any key.
+        if guard:
+            if re.search(r"\b(?:sign|log) in\b", text, re.I):
+                raise PromptBlocked(20)
+            if BLOCK.search(text):
+                raise PromptBlocked(21)
         if marker in text:
             return text
     raise ValueError
 
 
 def collect(fd, deadline):
-    prompt = read_frame(fd, "Ask (shift+tab to cycle)", deadline)
-    if BLOCK.search(prompt):
-        raise ValueError
+    read_frame(fd, "Ask (shift+tab to cycle)", deadline, guard=True)
     os.write(fd, b"/skills")
-    suggestion = read_frame(fd, "Open skills menu", deadline)
-    if BLOCK.search(suggestion) or not re.search(r"→\s+/skills\s+Open skills menu", suggestion):
+    suggestion = read_frame(fd, "Open skills menu", deadline, guard=True)
+    if not re.search(r"→\s+/skills\s+Open skills menu", suggestion):
         raise ValueError
     os.write(fd, b"\r")
     first = read_frame(fd, "→ + Create new skill", deadline)
@@ -116,6 +124,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except PromptBlocked as error:
+        sys.exit(error.args[0])
     except (TimeoutError, subprocess.TimeoutExpired):
         sys.exit(124)
     except (OSError, ValueError, AttributeError):

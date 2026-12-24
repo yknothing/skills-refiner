@@ -5,7 +5,7 @@ import { arch, platform, release } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import {
-  CURSOR_MENU_NAME, CURSOR_MENU_LIMIT, RUNTIME_SCHEMAS, collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion,
+  CLAUDE_MENU, CURSOR_GATES, CURSOR_MENU_NAME, CURSOR_MENU_LIMIT, RUNTIME_SCHEMAS, collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion,
   resolveRuntimeAdapterExecutable, runRuntimeExecutable, runtimeEntityId, sha256,
   validateRuntimeEvidence,
 } from './runtime-evidence.mjs';
@@ -109,13 +109,15 @@ export function parseCodexPromptCatalog(stdout) {
   return [...new Set(parseCodexPromptCatalogEntries(stdout).map(({ name }) => name))].sort();
 }
 
-export function parseClaudeInitCatalog(stdout) {
+export function parseClaudeInitCatalog(stdout, { local = false } = {}) {
+  const results = [];
   const initEvents = [];
   for (const line of stdout.split(/\r?\n/u)) {
     if (!line.trim()) continue;
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     if (event?.type === 'system' && event?.subtype === 'init') initEvents.push(event);
+    if (event?.type === 'result') results.push(event);
   }
   if (initEvents.length === 0) decodeFailure('init_missing', 'Claude system.init.skills was not found');
   if (initEvents.length !== 1) {
@@ -129,6 +131,17 @@ export function parseClaudeInitCatalog(stdout) {
       || typeof init.claude_code_version !== 'string'
       || !/^[0-9]+(?:\.[0-9]+){2}(?:[-+][A-Za-z0-9.-]+)?$/u.test(init.claude_code_version)) {
     decodeFailure('init_invalid', 'Claude system.init.skills is invalid');
+  }
+  if (local) {
+    const [result] = results;
+    if (results.length !== 1 || result.subtype !== 'success' || result.is_error !== false
+        || result.num_turns !== 0 || result.duration_api_ms !== 0 || result.total_cost_usd !== 0
+        || !result.modelUsage || Array.isArray(result.modelUsage) || typeof result.modelUsage !== 'object'
+        || Object.keys(result.modelUsage).length !== 0
+        || ['input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens']
+          .some((key) => result.usage?.[key] !== 0)) {
+      decodeFailure('local_result_invalid', 'Claude did not confirm a local zero-turn command');
+    }
   }
   const names = new Set(init.skills);
   return { names: [...names].sort(), runtimeVersion: init.claude_code_version ?? 'unknown' };
@@ -248,7 +261,7 @@ function baseEvidence({
       executable_identity: executableIdentity,
       host_environment: { platform: platform(), architecture: arch(), os_release: release(), node_version: process.version },
       command_contract: commandContract,
-      session_kind: adapter === 'codex' ? 'native_prompt_render' : adapter === 'claude' ? 'fresh_no_persistence' : 'native_skills_menu',
+      session_kind: adapter === 'codex' ? 'native_prompt_render' : adapter === 'claude' ? 'native_skills_command' : 'native_skills_menu',
       cwd: process.cwd(),
       auth_state: authState,
       sandbox_mode: 'read_only_probe',
@@ -292,12 +305,42 @@ function baseEvidence({
   return validateRuntimeEvidence(evidence);
 }
 
-export function probeRuntime({
-  home, adapter, policyPath, contextEventsPath = null, runner = spawnSync,
-  versionResolver = currentRuntimeAdapterVersion,
+export function probeRuntime({ home, adapter, policyPath, contextEventsPath = null, ...options }) {
+  // Preserve the controller gate before any executable runs.
+  const binding = collectRuntimeBinding({ home, adapter, policyPath });
+  const capture = captureNative({ adapter, ...options });
+  const { entries, baseResult, probeResult } = capture;
+  const catalog = resultForCatalog(entries, binding, baseResult, { identityCapable: adapter === 'codex' });
+  if (adapter === 'codex') {
+    catalog.recursion_observed = probeResult.decoding.outcome === 'parsed'
+      ? entries.some((entry) => binding.collections.some((collection) => (
+        entry.catalog_path?.startsWith(`${join(home, '.agents', 'skills', collection.collection_id)}/`)
+      )))
+      : 'unverified';
+    catalog.context_budget_pressure = contextPressureFromFile(contextEventsPath);
+    catalog.description_truncated = catalog.context_budget_pressure === true ? true : 'unverified';
+  }
+  return baseEvidence({ ...capture, binding, catalog });
+}
+
+// A separate, non-recordable catalog for investigating discovery during drift.
+export function discoverRuntime(options) {
+  const c = captureNative(options);
+  return {
+    schema_version: 'skills-refiner.native-catalog.v1', host: c.adapter, at: new Date().toISOString(),
+    cwd: process.cwd(), build: c.runtimeBuild ?? c.adapterVersion, executable: c.executableIdentity,
+    source: c.sourceKind, command: c.commandContract, outcome: c.baseResult, probe_result: c.probeResult,
+    binding: 'unbound', body_access: 'unverified', usage: 'unverified',
+    stdout_sha256: sha256(c.raw.stdout ?? ''), stderr_sha256: sha256(c.raw.stderr ?? ''),
+    ...(c.menuSummary ? { menu: c.menuSummary } : {}),
+    rows: c.baseResult === 'pass' ? c.entries : [],
+  };
+}
+
+function captureNative({
+  adapter, runner = spawnSync, versionResolver = currentRuntimeAdapterVersion,
   executableResolver = resolveRuntimeAdapterExecutable,
 }) {
-  const binding = collectRuntimeBinding({ home, adapter, policyPath });
   const executable = executableResolver(adapter);
   const adapterVersion = versionResolver(adapter, executable);
   if (adapter === 'codex') {
@@ -312,45 +355,38 @@ export function probeRuntime({
     const decoding = decodingResult(parseError);
     const baseResult = execution.outcome === 'exit_zero' && decoding.outcome === 'parsed'
       ? 'pass' : execution.failure_class === 'not_found' ? 'unsupported' : 'blocked';
-    const catalog = resultForCatalog(entries, binding, baseResult, { identityCapable: true });
-    catalog.recursion_observed = decoding.outcome === 'parsed'
-      ? entries.some((entry) => binding.collections.some((collection) => (
-        entry.catalog_path?.startsWith(`${join(home, '.agents', 'skills', collection.collection_id)}/`)
-      )))
-      : 'unverified';
-    catalog.context_budget_pressure = contextPressureFromFile(contextEventsPath);
-    catalog.description_truncated = catalog.context_budget_pressure === true ? true : 'unverified';
-    return baseEvidence({
+    return {
+      entries, baseResult,
       adapter, adapterVersion, executableIdentity: executable,
-      commandContract: ['codex', ...args], binding, catalog,
+      commandContract: ['codex', ...args],
       raw: { stdout: result.stdout, stderr: result.stderr }, authState: 'not_required_for_prompt_render', sourceKind: 'native_prompt',
       limitations: ['catalog metadata does not prove body access or instruction compliance'],
       probeResult: { execution, decoding },
-    });
+    };
   }
   if (adapter === 'claude') {
-    const args = ['-p', '--output-format', 'stream-json', '--no-session-persistence', 'Runtime catalog probe. Return exactly ok.'];
+    const args = CLAUDE_MENU.slice(1);
     const result = runRuntimeExecutable(
       executable, args, { encoding: 'utf8', timeout: 30_000, maxBuffer: MAX_OUTPUT }, runner,
     );
     let parsed = { names: [], runtimeVersion: 'unobserved' };
     let parseError = null;
-    try { parsed = parseClaudeInitCatalog(result.stdout ?? ''); } catch (error) { parseError = error; }
+    try { parsed = parseClaudeInitCatalog(result.stdout ?? '', { local: true }); } catch (error) { parseError = error; }
     const hasInit = !parseError;
     const execution = executionResult(result);
     const decoding = decodingResult(parseError);
-    const baseResult = hasInit && ['exit_zero', 'exit_nonzero'].includes(execution.outcome)
+    const baseResult = hasInit && execution.outcome === 'exit_zero'
       ? 'pass' : execution.failure_class === 'not_found' ? 'unsupported' : 'blocked';
-    const catalog = resultForCatalog(parsed.names.map((name) => ({ name, catalog_path: null, canonical_path: null })), binding, baseResult);
-    const authState = hasInit && execution.outcome === 'exit_zero' ? 'available'
-      : hasInit && execution.outcome === 'exit_nonzero' ? 'post_init_nonzero' : 'blocked';
-    return baseEvidence({
+    const entries = parsed.names.map((name) => ({ name, catalog_path: null, canonical_path: null }));
+    const authState = baseResult === 'pass' ? 'unverified' : 'blocked';
+    return {
+      entries, baseResult,
       adapter, adapterVersion, runtimeBuild: parsed.runtimeVersion, executableIdentity: executable,
-      commandContract: ['claude', '-p', '--output-format', 'stream-json', '--no-session-persistence', '<probe>'], binding, catalog,
+      commandContract: [...CLAUDE_MENU],
       raw: { stdout: result.stdout, stderr: result.stderr }, authState, sourceKind: 'native_init',
       limitations: ['system.init proves metadata enumeration only; body access is unverified'],
       probeResult: { execution, decoding },
-    });
+    };
   }
   const args = ['--mode', 'ask'];
   const helper = fileURLToPath(new URL('./cursor-menu.py', import.meta.url));
@@ -371,15 +407,15 @@ export function probeRuntime({
     } catch { /* Never infer a catalog from an incomplete menu. */ }
   }
   const entries = [...new Set(menu?.names ?? [])].map((name) => ({ name, catalog_path: null, canonical_path: null }));
-  const catalog = resultForCatalog(entries, binding, menu ? 'pass' : 'blocked');
-  return baseEvidence({
+  return {
+    entries, baseResult: menu ? 'pass' : 'blocked',
     adapter, adapterVersion, executableIdentity: executable,
-    commandContract: ['cursor-agent', ...args], binding, catalog,
+    commandContract: ['cursor-agent', ...args],
     raw: { stdout: result.stdout, stderr: result.stderr },
     authState: 'unverified', sourceKind: 'native_skills_menu',
     limitations: [CURSOR_MENU_LIMIT],
     menuSummary: { rows: menu?.count ?? 0, rejected: menu?.rejected ?? [] },
     probeResult: { execution, decoding: menu ? decodingResult(null)
-      : { outcome: 'invalid', error_code: 'menu_incomplete' } },
-  });
+      : { outcome: 'invalid', error_code: CURSOR_GATES[execution.exit_code] ?? 'menu_incomplete' } },
+  };
 }

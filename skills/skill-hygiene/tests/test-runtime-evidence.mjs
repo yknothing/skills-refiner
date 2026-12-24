@@ -12,7 +12,7 @@ import { buildCollectionPlan } from '../lib/collection-contract.mjs';
 import { collectionSpec } from '../lib/collection-specs.mjs';
 import { buildManagedPlan } from '../lib/managed-collection-contract.mjs';
 import {
-  parseClaudeInitCatalog, parseCodexPromptCatalog, parseCodexPromptCatalogEntries, probeRuntime,
+  discoverRuntime, parseClaudeInitCatalog, parseCodexPromptCatalog, parseCodexPromptCatalogEntries, probeRuntime,
 } from '../lib/runtime-adapters.mjs';
 import {
   collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion, DEFAULT_RUNTIME_POLICY,
@@ -1109,12 +1109,77 @@ test('historical host metadata remains valid evidence shape and becomes stale on
   }
 });
 
-test('Claude CLI version and native init build are distinct bindings', () => {
+const localResult = {
+  type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0, num_turns: 0,
+  duration_api_ms: 0, modelUsage: {},
+  usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+};
+
+test('discovery is independent of drift, never recordable and requires a complete local command', () => {
+  const home = fixtureHome();
+  try {
+    writeFileSync(join(home, '.agents', 'skills', 'langcraft', 'langcraft', 'SKILL.md'), 'local edits');
+    let calls = 0;
+    const init = JSON.stringify({ type: 'system', subtype: 'init', skills: ['tool'], claude_code_version: '2.1.250' });
+    const options = (events, status = 0) => ({
+      home, adapter: 'claude', versionResolver: () => '2.1.250 (Claude Code)',
+      runner: (_, args) => {
+        calls++;
+        assert.deepEqual(args, ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '/skills']);
+        return { status, stdout: [init, ...events.map((e) => JSON.stringify(e))].join('\n'), stderr: 'private-detail' };
+      },
+    });
+    assert.throws(() => probeRuntime(options([localResult])), { code: 'collection_member_drift' });
+    assert.equal(calls, 0);
+    const result = discoverRuntime(options([localResult]));
+    assert.equal(result.outcome, 'pass');
+    assert.equal(result.rows[0].name, 'tool');
+    assert.equal(result.binding, 'unbound');
+    assert.equal(result.usage, 'unverified');
+    assert.doesNotMatch(JSON.stringify(result), /private-detail/u);
+    assert.throws(() => validateRuntimeEvidence(result));
+    for (const events of [[], [localResult, localResult], ...[
+      { is_error: true }, { num_turns: 1 }, { total_cost_usd: 1 }, { modelUsage: { other: {} } },
+      { duration_api_ms: 1 }, { usage: { ...localResult.usage, input_tokens: 1 } },
+    ].map((patch) => [{ ...localResult, ...patch }])]) {
+      const failed = discoverRuntime(options(events));
+      assert.equal(failed.probe_result.decoding.error_code, 'local_result_invalid');
+      assert.deepEqual(failed.rows, []);
+    }
+    assert.equal(discoverRuntime(options([localResult], 1)).outcome, 'blocked');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('native catalog evidence cannot be recorded or reused from a different working directory', () => {
+  const home = fixtureHome();
+  const original = process.cwd();
+  try {
+    for (const adapter of ['claude', 'codex']) {
+      const init = { type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' };
+      const stdout = adapter === 'codex' ? codexPrompt(EXPECTED_CODEX, home)
+        : [init, localResult].map((x) => JSON.stringify(x)).join('\n');
+      const evidence = probeRuntime({ home, adapter, runner: () => ({ status: 0, stdout }) });
+      const record = () => recordRuntimeEvidence({ home, evidence, confirmation: evidence.evidence_id });
+      record();
+      process.chdir(home);
+      assert.throws(record, { code: 'runtime_evidence_stale' });
+      const stale = runtimeStatus({ home }).adapters[adapter];
+      assert.equal(stale.status, 'STALE');
+      assert.match(stale.reason, /workspace_changed/u);
+      process.chdir(original);
+    }
+  } finally {
+    process.chdir(original);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Claude local menu requires clean exit while historical post-init failures remain readable', () => {
   const home = fixtureHome();
   try {
     const runner = () => ({
       status: 1,
-      stdout: `${JSON.stringify({ type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' })}\n`,
+      stdout: `${JSON.stringify({ type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' })}\n${JSON.stringify(localResult)}\n`,
       stderr: 'Operation not permitted (os error 1)',
     });
     const evidence = probeRuntime({
@@ -1128,11 +1193,25 @@ test('Claude CLI version and native init build are distinct bindings', () => {
     assert.equal(evidence.probe_result.execution.outcome, 'exit_nonzero');
     assert.equal(evidence.probe_result.execution.failure_class, 'permission_denied');
     assert.equal(evidence.probe_result.decoding.outcome, 'parsed');
-    assert.equal(evidence.observations.catalog.probe_outcome, 'pass');
-    assert.equal(evidence.probe.auth_state, 'post_init_nonzero');
+    assert.equal(evidence.observations.catalog.probe_outcome, 'blocked');
+    assert.equal(evidence.probe.auth_state, 'blocked');
+    const success = probeRuntime({
+      home, adapter: 'claude', runner: () => ({ ...runner(), status: 0 }),
+      versionResolver: () => '2.1.250 (Claude Code)',
+    });
+    assert.equal(success.probe.auth_state, 'unverified');
+    assert.equal(success.observations.catalog.probe_outcome, 'pass');
+    const historical = structuredClone(success);
+    historical.probe.session_kind = 'fresh_no_persistence';
+    historical.probe.command_contract = ['claude', '-p', '--output-format', 'stream-json', '--no-session-persistence', '<probe>'];
+    historical.evidence.command_argv_redacted = historical.probe.command_contract;
+    historical.probe_result.execution = evidence.probe_result.execution;
+    historical.probe.auth_state = 'post_init_nonzero';
+    historical.evidence_id = computeEvidenceId(historical);
+    validateRuntimeEvidence(historical);
     assert.equal(evidence.observations.catalog.identity_conformance, 'unverified');
 
-    for (const forgedAuthState of ['available', 'blocked']) {
+    for (const forgedAuthState of ['available', 'post_init_nonzero']) {
       const forged = structuredClone(evidence);
       forged.probe.auth_state = forgedAuthState;
       forged.evidence_id = computeEvidenceId(forged);
@@ -1157,7 +1236,7 @@ test('Claude name-only evidence cannot self-promote to canonical identity proof'
         status: 0,
         stdout: `${JSON.stringify({
           type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250',
-        })}\n`,
+        })}\n${JSON.stringify(localResult)}\n`,
         stderr: '',
       }),
     });
@@ -1564,6 +1643,12 @@ assert sys.argv[1:] == ['--mode', 'ask']
 tty.setraw(0)
 def emit(text):
     print(text, flush=True)
+if '${mode}' == 'login':
+    emit('Press any key to log in...')
+    import select
+    if not select.select([0], [], [], 1)[0]:
+        sys.exit(2)
+    sys.exit(3)
 emit('Ask (shift+tab to cycle)')
 assert sys.stdin.buffer.read(7) == b'/skills'
 emit('${mode}' == 'trust' and 'Trust this project? → /skills Open skills menu' or '→ /skills Open skills menu')
@@ -1585,6 +1670,8 @@ assert sys.stdin.buffer.read(2) == b'\\x1b\\x04'
     const ok = run('ok');
     assert.deepEqual(ok.observations.catalog.observed_names, ['sample']);
     assert.deepEqual(ok.evidence.menu, { rows: 3, rejected: ['bad'] });
+    assert.equal(run('login').probe_result.decoding.error_code, 'menu_login_required');
+    assert.equal(run('trust').probe_result.decoding.error_code, 'menu_confirmation_required');
     for (const mode of ['trust', 'skipped']) {
       assert.equal(run(mode).observations.catalog.probe_outcome, 'blocked');
     }

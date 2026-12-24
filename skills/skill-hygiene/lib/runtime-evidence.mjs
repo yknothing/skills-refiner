@@ -47,6 +47,8 @@ const MAX_LIMITATION_TEXT = 1024;
 const RUNTIME_SKILL_NAME = /^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$/u;
 export const CURSOR_MENU_NAME = /^[A-Za-z0-9_.:-]+(?: [A-Za-z0-9_.:-]+)*$/u;
 export const CURSOR_MENU_LIMIT = 'Cursor /skills enumerates names only; duplicate paths, body access and authentication are unverified';
+export const CLAUDE_MENU = Object.freeze(['claude', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '/skills']);
+export const CURSOR_GATES = Object.freeze({ 20: 'menu_login_required', 21: 'menu_confirmation_required' });
 const NATIVE_RUNTIME_VERSION = /^[0-9]+(?:\.[0-9]+){2}(?:[-+][A-Za-z0-9.-]+)?$/u;
 const RUNTIME_ADAPTER_VERSION = Object.freeze({
   codex: /^codex-cli [0-9]+(?:\.[0-9]+){2}(?:[-+][A-Za-z0-9.-]+)?$/u,
@@ -872,7 +874,12 @@ function isCursorMenu(probe) {
   return probe?.adapter_id === 'cursor' && probe.session_kind === 'native_skills_menu';
 }
 
-function expectedCommandContract(adapter, menu) {
+function isClaudeMenu(probe) {
+  return probe?.adapter_id === 'claude' && probe.session_kind === 'native_skills_command';
+}
+
+function expectedCommandContract(adapter, menu, claudeMenu) {
+  if (claudeMenu) return CLAUDE_MENU;
   if (menu) return ['cursor-agent', '--mode', 'ask'];
   if (adapter === 'codex') return ['codex', 'debug', 'prompt-input', 'Runtime catalog probe. Do not execute tools.'];
   if (adapter === 'claude') return ['claude', '-p', '--output-format', 'stream-json', '--no-session-persistence', '<probe>'];
@@ -897,10 +904,12 @@ function validProbe(value, evidenceSchema) {
       || !validRuntimeExecutableIdentity(value.executable_identity)
       || value.executable_identity.command !== runtimeExecutableName(value.adapter_id)
       || !validHostEnvironment(value.host_environment)
-      || canonicalJson(value.command_contract) !== canonicalJson(expectedCommandContract(value.adapter_id, isCursorMenu(value)))
+      || canonicalJson(value.command_contract) !== canonicalJson(expectedCommandContract(value.adapter_id, isCursorMenu(value), isClaudeMenu(value)))
       || !boundedAbsolutePath(value.cwd) || value.sandbox_mode !== 'read_only_probe') {
     return false;
   }
+  if (isClaudeMenu(value)) return evidenceSchema === RUNTIME_SCHEMAS.evidence
+    && ['unverified', 'blocked'].includes(value.auth_state);
   if (isCursorMenu(value)) return evidenceSchema !== LEGACY_RUNTIME_EVIDENCE_SCHEMA && value.auth_state === 'unverified';
   const expectedSession = value.adapter_id === 'codex' ? 'native_prompt_render'
     : value.adapter_id === 'claude' ? 'fresh_no_persistence' : 'native_status_only';
@@ -937,7 +946,7 @@ function validLimitations(adapter, value, evidenceSchema, menu) {
     : parseError === 'parse_error:Claude system.init.skills was not found';
 }
 
-function validProbeResult(adapter, value, menu) {
+function validProbeResult(adapter, value, menu, claudeMenu) {
   if (!exactObjectKeys(value, ['execution', 'decoding'])
       || !exactObjectKeys(value.execution, ['outcome', 'exit_code', 'signal', 'failure_class'])
       || !exactObjectKeys(value.decoding, ['outcome', 'error_code'])) return false;
@@ -959,12 +968,16 @@ function validProbeResult(adapter, value, menu) {
   } else return false;
 
   const decoding = value.decoding;
+  if (menu && execution.outcome === 'exit_nonzero' && Object.hasOwn(CURSOR_GATES, execution.exit_code)) {
+    return decoding.outcome === 'invalid' && decoding.error_code === CURSOR_GATES[execution.exit_code];
+  }
   if (menu) return (decoding.outcome === 'parsed' && decoding.error_code === null)
     || (decoding.outcome === 'invalid' && decoding.error_code === 'menu_incomplete');
   if (adapter === 'cursor') {
     return decoding.outcome === 'not_applicable' && decoding.error_code === null;
   }
   if (decoding.outcome === 'parsed') return decoding.error_code === null;
+  if (claudeMenu && decoding.error_code === 'local_result_invalid') return decoding.outcome === 'invalid';
   const allowed = adapter === 'codex'
     ? ['not_json', 'wrong_shape', 'catalog_count_mismatch', 'catalog_missing', 'unknown']
     : ['init_missing', 'init_count_mismatch', 'init_invalid', 'unknown'];
@@ -1018,7 +1031,8 @@ function validV2ProbeSemantics(evidence) {
       if (!NATIVE_RUNTIME_VERSION.test(evidence.probe.runtime_build)) return false;
     } else if (evidence.probe.runtime_build !== 'unobserved') return false;
     const expectedAuth = decoding.outcome === 'parsed' && execution.outcome === 'exit_zero'
-      ? 'available'
+      ? (isClaudeMenu(evidence.probe) ? 'unverified' : 'available')
+      : isClaudeMenu(evidence.probe) ? 'blocked'
       : decoding.outcome === 'parsed' && execution.outcome === 'exit_nonzero'
         ? 'post_init_nonzero' : 'blocked';
     if (evidence.probe.auth_state !== expectedAuth) return false;
@@ -1028,7 +1042,8 @@ function validV2ProbeSemantics(evidence) {
   else if (adapter === 'codex') {
     expected = execution.outcome === 'exit_zero' && decoding.outcome === 'parsed' ? 'pass' : 'blocked';
   } else if (adapter === 'claude') {
-    expected = ['exit_zero', 'exit_nonzero'].includes(execution.outcome)
+    expected = (execution.outcome === 'exit_zero'
+      || (!isClaudeMenu(evidence.probe) && execution.outcome === 'exit_nonzero'))
       && decoding.outcome === 'parsed' ? 'pass' : 'blocked';
   } else if (isCursorMenu(evidence.probe)) {
     if (decoding.outcome === 'parsed' && execution.outcome !== 'exit_zero') return false;
@@ -1281,7 +1296,7 @@ export function validateRuntimeEvidence(evidence) {
       || !validObservationEnvelope(evidence.observations)
       || !validEvidenceMetadata(evidence.evidence, adapter, evidence.probe.command_contract, isCursorMenu(evidence.probe), catalog)
       || !validLimitations(adapter, evidence.limitations, schema, isCursorMenu(evidence.probe))
-      || (current && (!validProbeResult(adapter, evidence.probe_result, isCursorMenu(evidence.probe))
+      || (current && (!validProbeResult(adapter, evidence.probe_result, isCursorMenu(evidence.probe), isClaudeMenu(evidence.probe))
         || !validV2ProbeSemantics(evidence)))
       || !validEffectivePredicates(evidence.effective_predicates, catalog)
       || !DIGEST.test(evidence.evidence_id ?? '')
@@ -1408,6 +1423,9 @@ function runtimeProbeReason(evidence) {
       output_limit: 'probe_output_limit',
     };
     if (failureReasons[execution.failure_class]) return failureReasons[execution.failure_class];
+    if (isCursorMenu(evidence.probe) && Object.hasOwn(CURSOR_GATES, execution.exit_code)) {
+      return decoding.error_code;
+    }
     if (execution.outcome === 'exit_nonzero') return 'probe_exit_nonzero';
     if (execution.outcome === 'signaled') return 'probe_signaled';
     if (execution.outcome === 'spawn_error') return 'probe_spawn_error';
@@ -1437,7 +1455,7 @@ export function recordRuntimeEvidence({
   const current = collectRuntimeBinding({ home, adapter: evidence.probe.adapter_id, policyPath });
   const currentExecutable = executableResolver(evidence.probe.adapter_id);
   validateCatalogAgainstBinding(evidence, current);
-  if ((isCursorMenu(evidence.probe) && evidence.probe.cwd !== process.cwd())
+  if (evidence.probe.cwd !== process.cwd()
       || canonicalJson(evidence.deployment_binding) !== canonicalJson(current.deployment)
       || canonicalJson(evidence.artifact_binding.collections) !== canonicalJson(collectionEvidenceBinding(current.collections))
       || !sameRuntimeExecutable(evidence.probe.executable_identity, currentExecutable)
@@ -1568,7 +1586,7 @@ export function runtimeStatus({
         fail('invalid_runtime_record', 'current evidence does not match its immutable object', 'invalid');
       }
       const staleReasons = [];
-      if (isCursorMenu(evidence.probe) && evidence.probe.cwd !== process.cwd()) staleReasons.push('workspace_changed');
+      if (evidence.probe.cwd !== process.cwd()) staleReasons.push('workspace_changed');
       if (evidence.deployment_binding.policy_digest !== current.deployment.policy_digest) staleReasons.push('policy_changed');
       if (evidence.deployment_binding.root_inventory_digest !== current.deployment.root_inventory_digest) staleReasons.push('root_inventory_changed');
       if (evidence.deployment_binding.collection_control_digest !== current.deployment.collection_control_digest) staleReasons.push('collection_control_changed');

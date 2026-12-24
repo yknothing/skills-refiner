@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { probeRuntime } from './runtime-adapters.mjs';
+import { discoverRuntime, probeRuntime } from './runtime-adapters.mjs';
 import { MacosAdapterError } from './cleanup-macos.mjs';
 import {
   DEFAULT_RUNTIME_POLICY, RuntimeEvidenceError, recordRuntimeEvidence, runtimeStatus,
@@ -55,6 +55,9 @@ function freshRuntimeStatus(home, policyPath) {
 }
 
 export function exitCodeForRuntimeResult(value) {
+  if (value?.schema_version === 'skills-refiner.native-catalog.v1') {
+    return value.outcome === 'unsupported' ? 3 : 10;
+  }
   if (['skills-refiner.runtime-evidence.v1', 'skills-refiner.runtime-evidence.v2']
     .includes(value?.schema_version)) {
     if (value.observations?.catalog?.probe_outcome === 'unsupported') return 3;
@@ -98,6 +101,12 @@ function execute(argv) {
     if (options['--policy']) return resolve(options['--policy']);
     const retirement = hostLooposRetirement(home);
     return retirement?.confirmed ? retirement.path : DEFAULT_RUNTIME_POLICY;
+  }
+  if (command === 'discover') {
+    const options = parseOptions(argv.slice(2), new Set(['--adapter', '--output', '--json']));
+    const catalog = discoverRuntime({ adapter: required(options, '--adapter') });
+    if (options['--output']) writeExclusiveJson(options['--output'], catalog);
+    return catalog;
   }
   if (command === 'probe') {
     const options = parseOptions(argv.slice(2), new Set(['--adapter', '--policy', '--context-events', '--output', '--json']));

@@ -327,8 +327,8 @@ Physical collections organize source-owned Skills, but nesting alone does not
 reduce an Agent's catalog or context cost. The default runtime profile exposes
 the Better Skills members in the bound index (14 in the current source profile,
 13 in the preceding profile) plus the `pc-prodcraft`, `loopos`, and
-`langcraft` gateways to Codex and Claude. Cursor remains observe-only until a
-native catalog/profile probe is available. The profile never rewrites a
+`langcraft` gateways to Codex and Claude. A retirement policy can remove gateways.
+Cursor remains observe-only even when the native menu is readable. The profile never rewrites a
 same-name user-owned entry.
 
 Use a private directory, inspect the exact plan, and confirm its hash:
@@ -367,10 +367,30 @@ a persistence failure.
 New probes emit `skills-refiner.runtime-evidence.v2` with independent, bounded
 `probe_result.execution` and `probe_result.decoding` facts. A nonzero Codex
 process therefore cannot be reduced to a downstream JSON parse error, and even
-parseable output remains blocked after a nonzero Codex exit. Claude retains its
-documented ability to use a complete parsed `system.init` event as catalog
-evidence even when the process later exits nonzero; v2 calls that state
-`post_init_nonzero` and does not guess that authentication caused the exit. Raw
+parseable output remains blocked after a nonzero Codex exit. Historical Claude records can retain a complete `system.init`
+after a nonzero exit. The new session kind `native_skills_command` runs local
+`/skills` with session persistence off. It requires a clean exit, one init,
+and one successful result reporting zero turns, API time, tokens and cost.
+There is no model prompt fallback. Authentication remains unverified.
+Cursor stops before responding to login or permission prompts. A timeout,
+incomplete traversal or rejected item cannot establish discovery of that item.
+
+For native discovery independent of the release controller, run the following
+from the directory you want to examine, with a private output directory.
+
+```bash
+skills-refiner runtime discover --adapter claude --output "$SESSION_DIR/claude-catalog.json" --json
+```
+
+Use `codex`, `claude` or `cursor`. The result is an unbound catalog, exit 10
+even on successful discovery. Inspect `outcome` and `probe_result`. It cannot be
+recorded as deployment evidence. The ordinary probe still checks the controller
+before launching a process. These commands use the host CLI and its startup
+settings, including any configured hooks. Check the executable on PATH.
+Record and check evidence from the original working directory. A different
+directory makes a current observation stale for all three adapters.
+
+Raw
 probe streams and native exception messages are never copied into runtime
 evidence; probe diagnostics retain only allowlisted classifications and stream
 digests, and unexpected CLI failures use a fixed diagnostic. Evidence necessarily retains bounded structured paths for executable,
