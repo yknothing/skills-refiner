@@ -162,6 +162,31 @@ test('declarative source inspection supports folded YAML and pinned member sets'
   }
 });
 
+test('new Better releases reject registry omissions, extra names and redirected paths without disturbing active receipts', (t) => {
+  const { source, plan, fixture: { home } } = planned(t);
+  const args = { collectionId: 'better-skills', sourceRoot: source };
+  applyManagedPlan(plan, plan.plan_hash);
+  const file = join(source, 'skills.json');
+  const baseline = readFileSync(file, 'utf8');
+  assert.equal(reviewManagedChanges({ ...args, home }).head_registry_matches_profile, true);
+  for (const change of [
+    (entries) => { delete entries['bs-goal-loop']; },
+    (entries) => { entries.extra = { path: 'skills/extra/SKILL.md' }; },
+    (entries) => { entries['bs-goal-loop'].path = 'skills/other/SKILL.md'; },
+  ]) {
+    const doc = JSON.parse(baseline);
+    change(doc.skills['self-developed']);
+    writeFileSync(file, JSON.stringify(doc));
+    commitManagedSource(source, 'change source registry');
+    const review = reviewManagedChanges({ ...args, home });
+    assert.equal(review.head_registry_matches_profile, false);
+    assert.equal(review.next, 'review_registry');
+    assert.throws(() => inspectManagedSource({ ...args, revision: managedRevision(source) }),
+      { code: 'registry_profile_mismatch' });
+    assert.equal(statusManagedCollection({ home, collectionId: args.collectionId }).status, 'FILESYSTEM_READY');
+  }
+});
+
 test('managed source identity is stable across restrictive umasks', (t) => {
   const originalUmask = process.umask();
   try {

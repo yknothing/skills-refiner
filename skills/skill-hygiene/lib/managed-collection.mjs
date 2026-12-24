@@ -383,6 +383,16 @@ function applyPackagingReferenceActions(sourceRoot, target, spec, actions) {
   }
 }
 
+// A new release must not publish a registry that advertises omitted skills.
+// Historical receipts keep their original member profile.
+function matchesBetterRegistry(path, spec) {
+  const entries = JSON.parse(readFileSync(path, 'utf8'))?.skills?.['self-developed'];
+  return !!entries && typeof entries === 'object' && !Array.isArray(entries)
+    && Object.keys(entries).length === spec.members.length
+    && spec.members.every(({ name, sourcePath }) => Object.hasOwn(entries, name)
+      && entries[name]?.path === `${sourcePath}/SKILL.md`);
+}
+
 export function inspectManagedSource({ collectionId, sourceRoot, revision }) {
   const spec = collectionSpec(collectionId);
   const root = resolve(sourceRoot);
@@ -407,6 +417,9 @@ export function inspectManagedSource({ collectionId, sourceRoot, revision }) {
     const manifestPath = join(authorityRoot, spec.manifestPath);
     if (!lstatExists(manifestPath) || !lstatSync(manifestPath).isFile()) fail('invalid_manifest', `manifest is missing: ${manifestPath}`);
     upstreamVersionEvidence(authorityRoot, spec.upstreamVersion);
+    if (collectionId === 'better-skills' && !matchesBetterRegistry(manifestPath, spec)) {
+      fail('registry_profile_mismatch', 'self-developed registry entries must match the managed member names and paths');
+    }
     for (const rejected of spec.rejectedMembers) {
       const rejectedRoot = join(authorityRoot, rejected.sourcePath);
       assertRealDirectory(rejectedRoot, `rejected source member ${rejected.name}`);
@@ -1326,8 +1339,11 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     const dirty = rows.some((r) => r.committed !== r.draft);
     const tracked = tracking.refs.length > 0;
     const preserve = rows.some((r) => ['conflict', 'installed_only'].includes(r.kind));
+    const registryMismatch = collectionId === 'better-skills'
+      && !matchesBetterRegistry(join(revisionRoot, spec.manifestPath), spec);
     const next = ancestor !== plan.source.revision ? 'reconcile_base' : preserve ? 'preserve_installed'
-      : dirty ? 'review_draft' : !tracked ? 'local_candidate'
+      : dirty ? 'review_draft' : registryMismatch && current.status === 'FILESYSTEM_READY' ? 'review_registry'
+        : !tracked ? 'local_candidate'
         : current.status === 'DRIFTED' ? 'review_drift' : head === plan.source.revision ? 'aligned' : 'review_upgrade';
     if (readGit('rev-parse', 'HEAD') !== head || loadPlanFromControl(home, collectionId)?.plan_hash !== plan.plan_hash
         || fingerprint(previewFiles(sourceRoot, spec, join(temp, 'recheck'))) !== draftDigest
@@ -1337,6 +1353,9 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     return {
       schema_version: 'skills-refiner.collection.changes.v1', collection_id: collectionId,
       operation_id: paths.id, registered_revision: plan.source.revision, head, ancestor,
+      ...(collectionId === 'better-skills' && {
+        head_registry_matches_profile: !registryMismatch,
+      }),
       package_digest: draftDigest, installed_digest: fingerprint(installed),
       source_matches_install: draftDigest === fingerprint(installed),
       remote_tracked: tracked, package_dirty: dirty, controller_status: current.status,

@@ -64,7 +64,7 @@ function hostCard(o, host) {
 function reviewCard(review) {
   const action = {
     aligned: '已对齐', reconcile_base: '先核对分支基线', preserve_installed: '先保留安装端修改',
-    review_draft: '审核工作副本', local_candidate: '本地候选，待登记',
+    review_registry: '核对源码登记成员和打包范围', review_draft: '审核工作副本', local_candidate: '本地候选，待登记',
     review_drift: '核对部署漂移', review_upgrade: '可评估升级',
   }[review.next];
   const kinds = { conflict: '两端冲突', installed_only: '仅安装端', source_only: '仅源码侧',

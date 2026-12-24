@@ -33,7 +33,9 @@ For LangCraft and Better Skills, reconcile with the registered base and review
 changes in the source repository first. Supply only the clean successor checkout
 to `--prepare`. It needs a local origin tracking ref containing HEAD. It prints
 a checked plan without publishing, registering or applying it. Follow the existing
-approval and transaction flow below, then repeat the review. A dirty older
+approval and transaction flow below, then repeat the review. For Better Skills,
+`review_registry` means the committed self-developed member set or entry paths
+differ from the packaging profile. Resolve that mismatch before planning. A dirty older
 checkout can remain after a successful upgrade.
 
 Optional `--usage` requires sibling skill-debug and skills-panorama checkouts and
