@@ -515,4 +515,4 @@ CI 同时覆盖 collection 契约、来源证明、runtime CLI 和 panorama 的�
 
 ## 许可证
 
-MIT
+MITNC-1.0 — 详见 [LICENSE](LICENSE)。
