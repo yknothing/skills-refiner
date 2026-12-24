@@ -86,6 +86,8 @@ jobs:
         run: |
           node --test skills/skill-hygiene/tests/test-collection-cli.mjs \
             skills/skill-hygiene/tests/test-managed-collection.mjs \
+            skills/skill-hygiene/tests/test-route-rehearsal.mjs \
+            skills/skill-hygiene/tests/test-route-transaction.mjs \
             skills/skill-hygiene/tests/test-prodcraft-collection.mjs \
             skills/skill-hygiene/tests/test-runtime-evidence.mjs \
             skills/skill-hygiene/tests/test-runtime-profile.mjs

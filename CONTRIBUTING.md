@@ -89,6 +89,7 @@ bash skills/skill-hygiene/tests/test-scan.sh
 bash skills/skill-debug/tests/test-doctor.sh
 bash skills/skill-debug/tests/test-trace.sh
 bash skills/skill-debug/tests/test-probe.sh
+python3 -IB skills/skill-debug/tests/test-skill-usage.py
 bash skills/skill-debug/tests/test-dashboard.sh
 bash skills/skill-debug/tests/test-install-layout.sh
 bash skills/skill-debug/tests/test-observability-regressions.sh
@@ -112,11 +113,16 @@ node --test skills/skill-hygiene/tests/test-collection-contract.mjs \
 # macOS-only collection, runtime evidence, and profile transactions
 node --test skills/skill-hygiene/tests/test-collection-cli.mjs \
   skills/skill-hygiene/tests/test-managed-collection.mjs \
+  skills/skill-hygiene/tests/test-route-rehearsal.mjs \
+  skills/skill-hygiene/tests/test-route-transaction.mjs \
   skills/skill-hygiene/tests/test-prodcraft-collection.mjs \
   skills/skill-hygiene/tests/test-runtime-evidence.mjs \
   skills/skill-hygiene/tests/test-runtime-profile.mjs
 
 # Panorama interpretation and real CLI contracts
+node --test skills/skills-panorama/tests/test-governance.mjs
+node --test skills/skills-panorama/tests/test-panorama-compare.mjs
+node --test skills/skills-panorama/tests/test-panorama-history.mjs
 node --test skills/skills-panorama/tests/test-panorama-gaps.mjs
 node --test skills/skills-panorama/tests/test-panorama-html.mjs
 SKILLS_REFINER_NODE_BIN="$(command -v node)" bash skills/skills-panorama/tests/test-panorama-cli.sh

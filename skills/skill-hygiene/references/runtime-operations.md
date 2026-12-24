@@ -15,9 +15,9 @@ separate:
 - `QUALIFIED` — catalog, body-access, gateway-route, and context predicates all have qualifying evidence.
 
 The default policy exposes the Better Skills members in the bound index
-(14 in the current source profile, 13 in its predecessor) and only the
+(14 or 15 in release profiles, 13 in the older installation profile) and only the
 `pc-prodcraft`, `loopos`, and `langcraft` gateways for their collections to
-Codex and Claude. Cursor is observe-only. Run probe, record and status in
+Codex and Claude. Retirement policy may exclude a gateway. Cursor is observe-only. Run probe, record and status in
 the same workspace. The POSIX probe uses Python 3.11+ and the English
 Cursor Ask menu. It opens only `/skills`, traverses the selected rows and
 exits without selecting a skill or submitting a model task. A login check

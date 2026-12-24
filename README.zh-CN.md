@@ -316,9 +316,16 @@ skills-refiner collection changes COLLECTION --source /absolute/path/to/repo --j
 - `review_drift` 与 `review_upgrade` 需分别审核部署差异与升级计划。只有明确获批才使用原控制器的
   可恢复隔离、升级与回滚。生效后仍需复查宿主。对照命令不修改来源、安装或登记状态。
 
+升级 Better Skills 前，先看 `route_preflight` 中的同名入口。
+遇到阻塞时，先[演练切换并核对恢复步骤](skills/skill-hygiene/references/collection-operations.md#rehearse-a-route-change)，
+再决定是否用 `--route-manifest` 生成联合计划。合并源码不会执行安装计划。
+
+离线对照和本地使用证据见 [Skills Panorama](skills/skills-panorama/SKILL.md)
+与 [Skill Debug](skills/skill-debug/SKILL.md)。快照和报告应私下保存。
+
 物理 collection 解决来源与升级组织问题，但仅靠目录嵌套不会降低 Agent catalog
-或 context 成本。默认 runtime profile 向 Codex 与 Claude 暴露 已绑定索引中的 Better Skills
-成员（当前源码配置 14 项，上一个配置 13 项），以及 `pc-prodcraft`、`loopos`、`langcraft` 三个 gateway。退役策略可移除入口。
+或 context 成本。默认 runtime profile 向 Codex 与 Claude 暴露已绑定索引中的 Better Skills
+成员（可发布配置为 14 或 15 项，兼容旧安装的 13 项配置），以及 `pc-prodcraft`、`loopos`、`langcraft` 三个 gateway。退役策略可移除入口。
 Cursor 读取原生菜单后仍保持只观察。Profile 不会覆盖同名的
 user-owned 条目。
 

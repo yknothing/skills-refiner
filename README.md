@@ -341,10 +341,20 @@ Do not overwrite local edits, forge tracking references or edit INDEX.json.
 Use the existing reversible controller only for explicitly approved operations.
 This command does not manage the separate legacy ProdCraft controller.
 
+For Better Skills, review `route_preflight` before switching versions. A
+same-name override can block an upgrade. [Rehearse the switch and review
+recovery](skills/skill-hygiene/references/collection-operations.md#rehearse-a-route-change)
+before considering an explicit `--route-manifest` plan. Publishing this
+repository does not apply a plan.
+
+For offline comparisons and local usage evidence, see
+[Skills Panorama](skills/skills-panorama/SKILL.md) and
+[Skill Debug](skills/skill-debug/SKILL.md). Keep snapshots and reports private.
+
 Physical collections organize source-owned Skills, but nesting alone does not
 reduce an Agent's catalog or context cost. The default runtime profile exposes
-the Better Skills members in the bound index (14 in the current source profile,
-13 in the preceding profile) plus the `pc-prodcraft`, `loopos`, and
+the Better Skills members in the bound index (14 or 15 in the supported release
+profiles, 13 in the older installation profile) plus the `pc-prodcraft`, `loopos`, and
 `langcraft` gateways to Codex and Claude. A retirement policy can remove gateways.
 Cursor remains observe-only even when the native menu is readable. The profile never rewrites a
 same-name user-owned entry.
