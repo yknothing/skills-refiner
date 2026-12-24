@@ -258,6 +258,23 @@ test('workspace tool events keep read ranges separate from native invocations', 
   assert.throws(run, /invalid_usage_event/u);
 });
 
+test('Droid requires an activation digest and only Codex accepts an exact leading read', () => {
+  const row = { host: 'droid', name: 'example', kind: 'invoked', id: 'c'.repeat(64),
+    at: time(1), completed: time(2), digest: 'f'.repeat(64) };
+  const doc = { schema: 'skills-refiner.workspace-usage.v1', cwd: '/work', coverage: { droid: 'observed' }, events: [row] };
+  const run = () => replay('workspace-usage.json', doc);
+  assert.equal(run().invocations[0].host, 'droid');
+  row.digest = null;
+  assert.throws(run, /invalid_usage_event/u);
+  Object.assign(row, { digest: 'd'.repeat(64), kind: 'matched_read', completed: null });
+  assert.throws(run, /invalid_usage_event/u);
+  row.host = 'codex';
+  doc.coverage = { codex: 'observed' };
+  const report = run();
+  assert.equal(report.invocations.length, 0);
+  assert.match(renderHistoryHtml(report), /首条读取与指定文件全文一致/u);
+});
+
 test('unbound change reports cannot impersonate active releases', () => {
   assert.throws(() => replay('demo-changes.json', {
     schema_version: 'skills-refiner.collection.changes.v1', operation_id: 'unknown',

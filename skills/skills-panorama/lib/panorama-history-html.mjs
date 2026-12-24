@@ -92,13 +92,13 @@ function usageCard(call) {
 function bodyCard(b) {
   const isolated = b.method === 'isolated_invocation';
   const kind = { isolated_invocation: '隔离显式调用', read: '工具读取 · 完整性未证',
-    partial_read: '限行或分段读取', body_read: '正文读取记录' }[b.method];
+    matched_read: '首条读取与指定文件全文一致', partial_read: '限行或分段读取', body_read: '正文读取记录' }[b.method];
   const state = b.body === 'observed' ? '观察到正文' : '正文待证';
   return {
     host: b.host, title: `${b.host} · ${b.name ?? b.digest.slice(0, 12)}`, sub: kind,
     status: state, tags: ['body'], review: b.body !== 'observed', search: JSON.stringify(b),
-    body: `<p class="notice">归档仅说明该次读取。没有同一真实任务中的调用与结果证据，不能推断日常使用、指令遵循或任务成功。</p>
-      ${facts([['来源', kind], ['工作目录', b.cwd ?? '未记录'], ['技能', b.name ?? '无名称记录'], ['正文加载', state],
+    body: `<p class="notice">归档仅说明该次读取。全文匹配仅比对采集时指定的文件。读取本身不能证明日常使用、指令遵循或任务成功。</p>
+      ${facts([['来源', kind], ['工作目录', b.cwd ?? '未记录'], ['读取时间', timestamp(b.at)], ['技能', b.name ?? '无名称记录'], ['正文加载', state],
         ['任务使用', '未验证'], ['正文摘要', b.digest], ['文件摘要', b.source],
         ...(isolated ? [['隔离进程退出码', b.exit]] : [])])}`,
   };
@@ -180,7 +180,7 @@ export function renderHistoryHtml(history) {
     EMPTY_HIDDEN: cards.length ? 'hidden' : '', DETAIL_EMPTY_HIDDEN: cards.length ? 'hidden' : '',
     COLLECTOR_DETAILS: '', COLLECTION_DETAILS: '', RUNTIME_HINT: '按工作目录统计工具事件。未见记录不表示未使用。其它历史备注不能作为本次验证结果。',
     RUNTIME: history.coverage.map((item) => `<section class="runtime-adapter"><h3>${html(item.host)}</h3>
-      <p>${html(item.note ?? '仅登记')}</p></section>`).join('') || '<p>未提供补充宿主清单。</p>',
+      <p>${item.status ? '' : '历史备注 · '}${html(item.note ?? '仅登记')}</p></section>`).join('') || '<p>未提供补充宿主清单。</p>',
     FOOTER: 'skills-refiner.discovery-history.v1 · 仅核对历史，不修改配置、策略或安装。',
     REPORT_JSON: scriptJson(history),
   });

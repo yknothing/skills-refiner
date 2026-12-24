@@ -135,14 +135,14 @@ function skillCalls(events, source) {
 
 function workspaceUsage(data, source, invocations, bodies, coverage) {
   const { cwd, events } = data;
-  const hosts = ['opencode', 'cursor', 'codex', 'claude'];
+  const hosts = ['opencode', 'cursor', 'codex', 'claude', 'droid'];
   check(data.schema === 'skills-refiner.workspace-usage.v1' && typeof cwd === 'string'
     && cwd.startsWith('/') && cwd.length <= 4096 && Array.isArray(events) && events.length <= 16384
     && data.coverage && typeof data.coverage === 'object', 'invalid_usage_scope');
   const seen = new Set();
   for (const row of events) {
     const { host, name, id, kind, at, digest, completed = null } = row;
-    const call = host === 'claude' || host === 'opencode';
+    const call = host === 'claude' || host === 'opencode' || host === 'droid';
     check(hosts.includes(host) && ['observed', 'partial'].includes(data.coverage[host])
       && typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id) && !seen.has(id)
       && typeof name === 'string' && /^[\w.:-]{1,128}$/u.test(name)
@@ -150,7 +150,8 @@ function workspaceUsage(data, source, invocations, bodies, coverage) {
       && (call && kind !== 'requested'
         ? typeof at === 'string' && typeof completed === 'string' && Date.parse(completed) >= Date.parse(at)
         : completed === null)
-      && (call ? ['requested', 'invoked', 'failed'] : ['read', 'partial_read']).includes(kind)
+      && ((call ? ['requested', 'invoked', 'failed'] : ['read', 'partial_read']).includes(kind)
+        || (host === 'codex' && kind === 'matched_read'))
       && (digest === null ? call && (host === 'claude' || kind !== 'invoked')
         : typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest)), 'invalid_usage_event');
     seen.add(id);
