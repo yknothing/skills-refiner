@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   applyManagedPlan, compileManagedPlan, inspectManagedSource, MANAGED_APPLY_FAULT_PHASES,
   MANAGED_REPAIR_FAULT_PHASES,
-  recoverManagedOperation, repairManagedCollection, statusManagedCollection, undoManagedOperation,
+  recoverManagedOperation, repairManagedCollection, reviewManagedChanges, statusManagedCollection, undoManagedOperation,
 } from '../lib/managed-collection.mjs';
 import {
   computeManagedPlanHash, MANAGED_COLLECTION_SCHEMAS, validateManagedPlan,
@@ -51,6 +51,65 @@ function applyProjectionFreeSuccessor(fixture, source) {
   applyManagedPlan(plan, plan.plan_hash);
   return plan;
 }
+
+test('review covers local-only drift, conflicting drafts, capture, publication and rollback', (t) => {
+  const { source, plan, fixture: { home } } = planned(t, 'langcraft');
+  const collectionId = 'langcraft';
+  const active = applyManagedPlan(plan, plan.plan_hash);
+  const args = { home, collectionId, sourceRoot: source };
+  const review = () => reviewManagedChanges(args);
+  assert.equal(review().next, 'aligned');
+  const installed = join(plan.target.collection_root, 'langcraft', 'SKILL.md');
+  const file = join(source, 'skills', 'langcraft-router', 'SKILL.md');
+  const old = readFileSync(file, 'utf8');
+  const change = old + '\nAn edit worth preserving.\n';
+  writeFileSync(installed, change);
+  assert.equal(review().next, 'preserve_installed');
+  writeFileSync(file, old + '\nAnother edit.\n');
+  assert.equal(review().rows[0].kind, 'conflict');
+  writeFileSync(file, change);
+  const draft = review();
+  assert.equal(draft.next, 'review_draft');
+  assert.equal(draft.rows[0].kind, 'captured');
+  assert.equal(draft.rows[0].path, 'langcraft/SKILL.md');
+  assert.doesNotMatch(JSON.stringify(draft), /worth preserving/u);
+  assert.equal(readFileSync(installed, 'utf8'), change);
+  const commit = spawnSync('/usr/bin/git', ['-C', source, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Capture draft'], { encoding: 'utf8' });
+  assert.equal(commit.status, 0, commit.stderr);
+  assert.equal(review().next, 'local_candidate');
+  const revision = managedRevision(source);
+  assert.throws(() => compileManagedPlan({ ...args, revision }), { code: 'source_revision_not_remote_tracked' });
+  attestManagedRevision(source);
+  assert.equal(review().next, 'review_drift');
+  assert.throws(() => compileManagedPlan({ ...args, revision }), { code: 'predecessor_drift' });
+  const repair = repairManagedCollection({ home, collectionId, confirmation: active.operation_id });
+  assert.equal(readFileSync(join(repair.quarantined_pre_state, 'langcraft/SKILL.md'), 'utf8'), change);
+  assert.equal(review().next, 'review_upgrade');
+  const successor = compileManagedPlan({ ...args, revision });
+  const done = applyManagedPlan(successor, successor.plan_hash);
+  assert.equal(review().next, 'aligned');
+  assert.equal(readFileSync(installed, 'utf8'), change);
+  undoManagedOperation({ home, operationId: done.operation_id, confirmation: done.operation_id });
+  assert.equal(readFileSync(installed, 'utf8'), old);
+  assert.equal(readFileSync(file, 'utf8'), change);
+});
+
+test('review uses deployed paths and rejects unsafe inputs and different repositories', (t) => {
+  const { source, plan, fixture: { home } } = planned(t, 'better-skills');
+  applyManagedPlan(plan, plan.plan_hash);
+  const review = () => reviewManagedChanges({ home, sourceRoot: source, collectionId: 'better-skills' });
+  assert.deepEqual(review().rows, []);
+  const extra = join(source, 'skills', 'bs-prdefine', 'new.md');
+  writeFileSync(extra, 'draft');
+  assert.equal(review().rows[0].kind, 'source_only');
+  unlinkSync(extra);
+  symlinkSync('/dev/null', extra);
+  assert.throws(review, /cannot compare links/u);
+  unlinkSync(extra);
+  assert.equal(spawnSync('/usr/bin/git', ['-C', source, 'remote', 'set-url', 'origin', 'unrelated']).status, 0);
+  assert.throws(review, { code: 'source_origin_mismatch' });
+});
 
 test('declarative source inspection supports folded YAML and pinned member sets', (t) => {
   const root = makeManagedRoot();

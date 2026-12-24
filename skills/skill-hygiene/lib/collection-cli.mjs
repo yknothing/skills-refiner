@@ -12,6 +12,7 @@ import {
   ManagedCollectionError,
   recoverManagedOperation,
   repairManagedCollection,
+  reviewManagedChanges,
   statusManagedCollection,
   undoManagedOperation,
 } from './managed-collection.mjs';
@@ -82,6 +83,11 @@ function execute(argv) {
     parseOptions(argv.slice(2), new Set(['--fresh', '--json']));
     const listed = listManagedCollections({ home });
     return { ...listed, collections: [statusProdcraftCollection({ home }), ...listed.collections] };
+  }
+  if (command === 'changes') {
+    if (!managedCollectionIds().includes(argv[2])) invalid('changes requires a declarative managed collection');
+    const options = parseOptions(argv.slice(3), new Set(['--source', '--json']));
+    return reviewManagedChanges({ collectionId: argv[2], home, sourceRoot: resolve(required(options, '--source')) });
   }
   if (command === 'check') {
     if (argv[2] !== 'prodcraft' && !managedCollectionIds().includes(argv[2])) invalid();

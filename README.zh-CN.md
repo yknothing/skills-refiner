@@ -299,6 +299,23 @@ active identity。
 
 ### 运行时暴露面与证据
 
+修复或升级前，先运行只读对照。
+
+```bash
+skills-refiner collection changes COLLECTION --source /absolute/path/to/repo --json
+```
+
+适用于声明式集合。独立的 ProdCraft 控制器仍沿用原流程。工具先核对活动计划和归档，
+再按打包后的相对路径比较登记文件、实际安装、源码 HEAD 和工作副本。摘要覆盖包内文件内容与可执行位，
+排除控制器生成的索引和定位文件。包内一致不代表整个仓库干净，也不表示已发布。
+
+- `reconcile_base` 说明登记版本不在当前 HEAD 历史中。另开基于登记版本的工作树，仅合入缺失增量。
+- `preserve_installed` 表示安装侧有独有改动或冲突。先保留这些内容，避免直接修复。
+- `review_draft` 在确认共享资源、引用和项目测试后单独提交。复查安装差异是否均为 `captured`。
+- `local_candidate` 仍需经批准后推送并核实来源。禁止手改索引或伪造跟踪引用。
+- `review_drift` 与 `review_upgrade` 需分别审核部署差异与升级计划。只有明确获批才使用原控制器的
+  可恢复隔离、升级与回滚。生效后仍需复查宿主。对照命令不修改来源、安装或登记状态。
+
 物理 collection 解决来源与升级组织问题，但仅靠目录嵌套不会降低 Agent catalog
 或 context 成本。默认 runtime profile 向 Codex 与 Claude 暴露 已绑定索引中的 Better Skills
 成员（当前源码配置 14 项，上一个配置 13 项），以及 `pc-prodcraft`、`loopos`、`langcraft` 三个 gateway。退役策略可移除入口。

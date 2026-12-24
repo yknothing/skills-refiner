@@ -323,6 +323,24 @@ an explicit schema migration rather than silently changing active identity.
 
 ### Runtime-aware exposure and evidence
 
+Review changes before repairing or upgrading a declarative collection.
+
+```bash
+skills-refiner collection changes COLLECTION --source /absolute/path/to/repo --json
+```
+
+The comparison checks the active controller and immutable artifact, then
+compares registered package files, installation, Git HEAD and the worktree
+after packaging. It compares bytes and executable bits, excluding generated
+control files. It does not certify the whole repository or write a plan.
+Keep the base revision and installed edits. Reconcile divergent histories in
+a separate worktree. Check shared resources, run project tests and commit
+there. Recheck that all installed edits are captured. A local candidate still
+requires origin tracking and the normal review, repair and release checks.
+Do not overwrite local edits, forge tracking references or edit INDEX.json.
+Use the existing reversible controller only for explicitly approved operations.
+This command does not manage the separate legacy ProdCraft controller.
+
 Physical collections organize source-owned Skills, but nesting alone does not
 reduce an Agent's catalog or context cost. The default runtime profile exposes
 the Better Skills members in the bound index (14 in the current source profile,

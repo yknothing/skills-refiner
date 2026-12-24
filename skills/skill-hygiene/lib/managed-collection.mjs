@@ -1223,6 +1223,122 @@ function ensureArtifact(plan, paths) {
   try { fsyncSync(parent); } finally { closeSync(parent); }
 }
 
+// A draft is a comparison, never an installable plan. Compare package paths
+// after reference relocation so a generated link is not mistaken for an edit.
+function fileInventory(root) {
+  const files = new Map();
+  let budget = 128 * 1024 * 1024;
+  function walk(path) {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
+      fail('unsafe_change_entry', 'cannot compare links or special files');
+    }
+    if (stat.isDirectory()) {
+      for (const entry of readdirSync(path).sort()) {
+        if (entry !== '.DS_Store') walk(join(path, entry));
+      }
+      return;
+    }
+    if ((budget -= stat.size) < 0 || files.size >= 100000) fail('change_limit', 'collection exceeds review budget');
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = fstatSync(fd);
+      if (!before.isFile() || before.ino !== stat.ino || before.dev !== stat.dev
+          || before.ctimeMs !== stat.ctimeMs) fail('change_race', 'input changed during review');
+      const digest = sha256(readFileSync(fd));
+      if (before.ctimeMs !== fstatSync(fd).ctimeMs) fail('change_race', 'input changed during review');
+      files.set(relative(root, path), `${stat.mode & 0o111 ? 'x' : 'f'}:${digest}`);
+    } finally { closeSync(fd); }
+  }
+  assertRealDirectory(root, 'comparison root');
+  walk(root);
+  return files;
+}
+
+function previewFiles(root, spec, destination) {
+  const inputs = packagingMappings(spec).map(({ sourcePath }) => join(root, sourcePath));
+  for (const path of inputs) {
+    assertRealResource(path, 'package input');
+    if (lstatSync(path).isDirectory()) fileInventory(path);
+  }
+  const graph = referenceGraph(root, inputs, { allowMissing: true, excludedPaths: new Set(spec.referenceExclusions) });
+  const actions = packagingReferenceActions(root, spec, graph);
+  copyPackagingInputs(root, destination, spec);
+  applyPackagingReferenceActions(root, destination, spec, actions);
+  return fileInventory(destination);
+}
+
+export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
+  refuseRetired(home, collectionId);
+  const spec = collectionSpec(collectionId);
+  const plan = loadPlanFromControl(home, collectionId);
+  if (!plan || plan.home !== home || plan.collection_id !== collectionId) fail('unmanaged', 'no matching active plan');
+  const paths = operationPaths(plan);
+  assertTrustedRepairArtifact(plan, paths);
+  const current = statusManagedCollection({ collectionId, home });
+  if (current.operation_id !== paths.id || !['FILESYSTEM_READY', 'DRIFTED'].includes(current.status)
+      || current.issues.some((s) => !/^(MEMBER_DRIFT|RESOURCE_DRIFT|UNEXPECTED_COLLECTION_ENTRY|MISSING_COLLECTION_ENTRY):/u.test(s))) {
+    fail('untrusted_baseline', 'resolve controller or metadata inconsistencies before comparing files');
+  }
+  assertRealDirectory(sourceRoot, 'source root');
+  const { git, readObjects } = sourceGitAccess(sourceRoot);
+  const readGit = (...args) => {
+    const result = git(...args);
+    if (result.status !== 0) fail('unverified_source', 'cannot inspect local Git history');
+    return result.stdout.trim();
+  };
+  if (readGit('rev-parse', '--show-toplevel') !== sourceRoot
+      || !approvedGithubOrigin(readGit('remote', 'get-url', 'origin'), spec)) {
+    fail('source_origin_mismatch', 'source is not the expected collection repository');
+  }
+  const head = readGit('rev-parse', 'HEAD');
+  const ancestor = readGit('merge-base', head, plan.source.revision);
+  const tracking = originTrackingRefsContaining(git, head);
+  if (!tracking.ok) fail('unverified_source', 'cannot inspect remote-tracking references');
+  const temp = realpathSync(mkdtempSync(join(tmpdir(), 'skills-refiner-review-')));
+  try {
+    const revisionRoot = join(temp, 'revision');
+    materializeGitRevision({ readObjects, revision: head, destination: revisionRoot, fail });
+    const registered = previewFiles(paths.artifactRepo, spec, join(temp, 'registered'));
+    const committed = previewFiles(revisionRoot, spec, join(temp, 'committed'));
+    const draft = previewFiles(sourceRoot, spec, join(temp, 'draft'));
+    const fingerprint = (files) => sha256(Buffer.from(canonicalJson([...files])));
+    const draftDigest = fingerprint(draft);
+    const installed = fileInventory(plan.target.collection_root);
+    const initial = fingerprint(installed);
+    // The controller has separately checked the generated index and gateway locator.
+    installed.delete('INDEX.json');
+    if (plan.target.exposure.type === 'gateway') installed.delete(join(plan.target.exposure.name, locatorFilename(plan)));
+    const rows = [];
+    for (const path of [...new Set([registered, committed, draft, installed].flatMap((m) => [...m.keys()]))].sort()) {
+      const [base, headFile, work, live] = [registered, committed, draft, installed].map((m) => m.get(path) ?? null);
+      if (base === live && live === work && work === headFile) continue;
+      const kind = live !== base ? work === live ? 'captured' : work === base ? 'installed_only' : 'conflict'
+        : work !== base ? 'source_only' : 'worktree_only';
+      rows.push({ path, kind, registered: base, installed: live, committed: headFile, draft: work });
+    }
+    const dirty = rows.some((r) => r.committed !== r.draft);
+    const tracked = tracking.refs.length > 0;
+    const preserve = rows.some((r) => ['conflict', 'installed_only'].includes(r.kind));
+    const next = ancestor !== plan.source.revision ? 'reconcile_base' : preserve ? 'preserve_installed'
+      : dirty ? 'review_draft' : !tracked ? 'local_candidate'
+        : current.status === 'DRIFTED' ? 'review_drift' : head === plan.source.revision ? 'aligned' : 'review_upgrade';
+    if (readGit('rev-parse', 'HEAD') !== head || loadPlanFromControl(home, collectionId)?.plan_hash !== plan.plan_hash
+        || fingerprint(previewFiles(sourceRoot, spec, join(temp, 'recheck'))) !== draftDigest
+        || fingerprint(fileInventory(plan.target.collection_root)) !== initial) {
+      fail('change_race', 'generation changed during review');
+    }
+    return {
+      schema_version: 'skills-refiner.collection.changes.v1', collection_id: collectionId,
+      operation_id: paths.id, registered_revision: plan.source.revision, head, ancestor,
+      package_digest: draftDigest, installed_digest: fingerprint(installed),
+      source_matches_install: draftDigest === fingerprint(installed),
+      remote_tracked: tracked, package_dirty: dirty, controller_status: current.status,
+      issues: current.issues, next, rows, mutation_occurred: false,
+    };
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}
+
 function runtimeLocator(plan, paths) {
   if (plan.target.exposure.type !== 'gateway') return null;
   return {
