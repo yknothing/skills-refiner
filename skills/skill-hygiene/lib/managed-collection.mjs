@@ -385,16 +385,30 @@ function applyPackagingReferenceActions(sourceRoot, target, spec, actions) {
 
 // A new release must not publish a registry that advertises omitted skills.
 // Historical receipts keep their original member profile.
-function matchesBetterRegistry(path, spec) {
-  const entries = JSON.parse(readFileSync(path, 'utf8'))?.skills?.['self-developed'];
-  return !!entries && typeof entries === 'object' && !Array.isArray(entries)
-    && Object.keys(entries).length === spec.members.length
-    && spec.members.every(({ name, sourcePath }) => Object.hasOwn(entries, name)
-      && entries[name]?.path === `${sourcePath}/SKILL.md`);
+function releaseSpec(root, spec) {
+  if (spec.collectionId !== 'better-skills') return spec;
+  const path = join(root, spec.manifestPath);
+  assertRealResource(path, 'registry');
+  const entries = readJson(path, 'invalid_manifest')?.skills?.['self-developed'];
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return null;
+  const names = Object.keys(entries);
+  const members = spec.releaseProfiles.find((profile) => names.length === profile.length
+    && profile.every(({ name, sourcePath }) => Object.hasOwn(entries, name)
+      && entries[name]?.path === `${sourcePath}/SKILL.md`));
+  return members ? { ...spec, members } : null;
+}
+
+// Replay the exact validated generation, including its shared resources.
+function recordedSpec(plan) {
+  return {
+    ...collectionSpec(plan.collection_id),
+    members: plan.source.members.map(({ name, source_path }) => ({ name, sourcePath: source_path })),
+    sharedPaths: plan.source.resources.map(({ source_path }) => source_path),
+  };
 }
 
 export function inspectManagedSource({ collectionId, sourceRoot, revision }) {
-  const spec = collectionSpec(collectionId);
+  let spec = collectionSpec(collectionId);
   const root = resolve(sourceRoot);
   if (root !== sourceRoot) fail('unsafe_source_root', 'source root must be normalized and absolute');
   assertRealDirectory(root, 'source root');
@@ -417,7 +431,8 @@ export function inspectManagedSource({ collectionId, sourceRoot, revision }) {
     const manifestPath = join(authorityRoot, spec.manifestPath);
     if (!lstatExists(manifestPath) || !lstatSync(manifestPath).isFile()) fail('invalid_manifest', `manifest is missing: ${manifestPath}`);
     upstreamVersionEvidence(authorityRoot, spec.upstreamVersion);
-    if (collectionId === 'better-skills' && !matchesBetterRegistry(manifestPath, spec)) {
+    spec = releaseSpec(authorityRoot, spec);
+    if (!spec) {
       fail('registry_profile_mismatch', 'self-developed registry entries must match the managed member names and paths');
     }
     for (const rejected of spec.rejectedMembers) {
@@ -491,12 +506,11 @@ function qualifiedProjectionTarget({ path, name, legacyPath, candidate, spec }) 
   let destination;
   try { destination = realpathSync(path); } catch { return false; }
   if (sameFilesystemObject(destination, legacyPath)) return true;
-  const member = spec.members.find((entry) => entry.name === name);
   const candidateMember = candidate?.members.find((entry) => entry.name === name);
-  if (!member || !candidateMember) return false;
+  if (!candidateMember) return false;
   try {
     if (treeDigest(destination) !== candidateMember.tree_digest) return false;
-    if (sameFilesystemObject(destination, join(candidate.root, member.sourcePath))) return true;
+    if (sameFilesystemObject(destination, join(candidate.root, candidateMember.source_path))) return true;
     const { git } = sourceGitAccess(destination);
     const top = git('rev-parse', '--show-toplevel');
     const head = git('rev-parse', 'HEAD');
@@ -505,7 +519,7 @@ function qualifiedProjectionTarget({ path, name, legacyPath, candidate, spec }) 
     const topRoot = realpathSync(top.stdout.trim());
     return head.stdout.trim() === candidate.revision
       && approvedGithubOrigin(remote.stdout.trim(), spec)
-      && sameFilesystemObject(destination, join(topRoot, member.sourcePath));
+      && sameFilesystemObject(destination, join(topRoot, candidateMember.source_path));
   } catch { return false; }
 }
 function projectionRoots(home, skillsRoot) {
@@ -517,11 +531,15 @@ function projectionRoots(home, skillsRoot) {
 }
 
 export function inspectManagedNameCollisions({ collectionId, home, excludePaths = new Set() }) {
+  return inspectProfileCollisions({ collectionId, home, excludePaths, members: collectionSpec(collectionId).members });
+}
+
+function inspectProfileCollisions({ collectionId, home, excludePaths, members }) {
   const spec = collectionSpec(collectionId);
   const skillsRoot = join(home, '.agents/skills');
   const receipt = readJson(join(home, '.agents/.skill-lock.json'), 'invalid_receipt');
   const receiptClaims = new Map(Object.entries(receipt.skills ?? {}));
-  const names = new Set([...spec.members.map(({ name }) => name), ...spec.preservedNames]);
+  const names = new Set([...members.map(({ name }) => name), ...spec.preservedNames]);
   const candidates = [
     ...[...names].map((name) => ({ scope: 'global', agent: null, name, path: join(skillsRoot, name) })),
     ...projectionRoots(home, skillsRoot).flatMap(({ agent, root }) => [...names].map((name) => ({ scope: 'agent', agent, name, path: join(root, name) }))),
@@ -567,6 +585,10 @@ export function observeManagedInstall({
   activeExposurePaths = new Set(),
 }) {
   const spec = collectionSpec(collectionId);
+  const members = candidate ? spec.releaseProfiles.find((profile) =>
+    profile.length === candidate.members.length && profile.every((m, i) =>
+      m.name === candidate.members[i].name && m.sourcePath === candidate.members[i].source_path)) : spec.members;
+  if (!members) fail('registry_profile_mismatch', 'candidate is outside the approved release profiles');
   const normalizedHome = resolve(home);
   if (normalizedHome !== home) fail('unsafe_home', 'HOME must be normalized and absolute');
   assertRealDirectory(home, 'HOME');
@@ -579,8 +601,8 @@ export function observeManagedInstall({
     .map(([name, value]) => ({ name, receipt: value }))
     .sort((a, b) => a.name.localeCompare(b.name, 'en'));
   const byName = new Map(sourceEntries.map((entry) => [entry.name, entry.receipt]));
-  const expectedNames = new Set(spec.members.map(({ name }) => name));
-  const memberByName = new Map(spec.members.map((member) => [member.name, member]));
+  const memberByName = new Map(members.map((member) => [member.name, member]));
+  const expectedNames = new Set(memberByName.keys());
   const skillsRoot = join(home, '.agents/skills');
   const conflicts = [];
   const legacy = [];
@@ -655,7 +677,7 @@ export function observeManagedInstall({
   const ownedPaths = new Set([...legacy.map(({ path }) => path), ...projections.map(({ path }) => path)]);
   if (activeCollectionRoot !== null) ownedPaths.add(activeCollectionRoot);
   for (const path of activeExposurePaths) ownedPaths.add(path);
-  const nameCollisions = inspectManagedNameCollisions({ collectionId, home, excludePaths: ownedPaths });
+  const nameCollisions = inspectProfileCollisions({ collectionId, home, members, excludePaths: ownedPaths });
   const projectedRoots = new Set([
     ...projections.map(({ root }) => root),
     ...nameCollisions.filter(({ scope, relation }) => scope === 'agent' && relation === 'same_repository_name')
@@ -755,6 +777,9 @@ export function compileManagedPlan({ collectionId, home, sourceRoot, revision, n
   const spec = collectionSpec(collectionId);
   const source = inspectManagedSource({ collectionId, sourceRoot, revision });
   const activePlan = loadPlanFromControl(home, collectionId);
+  if (collectionId === 'better-skills' && activePlan?.source.members.length > source.members.length) {
+    fail('registry_profile_reduction', 'use the reviewed undo flow to restore a smaller generation');
+  }
   const predecessor = activePlan === null
     ? null
     : observeManagedPredecessor({ plan: activePlan, home, candidate: source });
@@ -1313,14 +1338,11 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     const revisionRoot = join(temp, 'revision');
     materializeGitRevision({ readObjects, revision: head, destination: revisionRoot, fail });
     // Baselines follow the validated generation, not today's packaging profile.
-    const registeredSpec = {
-      ...spec,
-      members: plan.source.members.map(({ name, source_path }) => ({ name, sourcePath: source_path })),
-      sharedPaths: plan.source.resources.map(({ source_path }) => source_path),
-    };
-    const registered = previewFiles(paths.artifactRepo, registeredSpec, join(temp, 'registered'));
-    const committed = previewFiles(revisionRoot, spec, join(temp, 'committed'));
-    const draft = previewFiles(sourceRoot, spec, join(temp, 'draft'));
+    const registered = previewFiles(paths.artifactRepo, recordedSpec(plan), join(temp, 'registered'));
+    const headSpec = releaseSpec(revisionRoot, spec);
+    const committed = previewFiles(revisionRoot, headSpec ?? spec, join(temp, 'committed'));
+    const previewDraft = (dir) => previewFiles(sourceRoot, releaseSpec(sourceRoot, spec) ?? headSpec ?? spec, join(temp, dir));
+    const draft = previewDraft('draft');
     const fingerprint = (files) => sha256(Buffer.from(canonicalJson([...files])));
     const draftDigest = fingerprint(draft);
     const installed = fileInventory(plan.target.collection_root);
@@ -1339,14 +1361,14 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
     const dirty = rows.some((r) => r.committed !== r.draft);
     const tracked = tracking.refs.length > 0;
     const preserve = rows.some((r) => ['conflict', 'installed_only'].includes(r.kind));
-    const registryMismatch = collectionId === 'better-skills'
-      && !matchesBetterRegistry(join(revisionRoot, spec.manifestPath), spec);
+    const registryBlocked = !headSpec || (collectionId === 'better-skills'
+      && headSpec.members.length < plan.source.members.length);
     const next = ancestor !== plan.source.revision ? 'reconcile_base' : preserve ? 'preserve_installed'
-      : dirty ? 'review_draft' : registryMismatch && current.status === 'FILESYSTEM_READY' ? 'review_registry'
+      : dirty ? 'review_draft' : registryBlocked ? 'review_registry'
         : !tracked ? 'local_candidate'
         : current.status === 'DRIFTED' ? 'review_drift' : head === plan.source.revision ? 'aligned' : 'review_upgrade';
     if (readGit('rev-parse', 'HEAD') !== head || loadPlanFromControl(home, collectionId)?.plan_hash !== plan.plan_hash
-        || fingerprint(previewFiles(sourceRoot, spec, join(temp, 'recheck'))) !== draftDigest
+        || fingerprint(previewDraft('recheck')) !== draftDigest
         || fingerprint(fileInventory(plan.target.collection_root)) !== initial) {
       fail('change_race', 'generation changed during review');
     }
@@ -1354,7 +1376,7 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
       schema_version: 'skills-refiner.collection.changes.v1', collection_id: collectionId,
       operation_id: paths.id, registered_revision: plan.source.revision, head, ancestor,
       ...(collectionId === 'better-skills' && {
-        head_registry_matches_profile: !registryMismatch,
+        head_registry_matches_profile: Boolean(headSpec),
       }),
       package_digest: draftDigest, installed_digest: fingerprint(installed),
       source_matches_install: draftDigest === fingerprint(installed),
@@ -1405,7 +1427,7 @@ function expectedIndex(plan, paths, members = expectedMembers(plan, paths)) {
 function materializeCollection(plan, paths, target = paths.stageCollection) {
   assertSafeManagedPath(plan.home, target);
   if (lstatExists(target)) fail('stage_conflict', `staging target exists: ${target}`);
-  const spec = collectionSpec(plan.collection_id);
+  const spec = recordedSpec(plan);
   const sourceGraph = referenceGraph(paths.artifactRepo, [
     ...spec.members.map(({ sourcePath }) => join(paths.artifactRepo, sourcePath)),
     ...spec.sharedPaths.map((sourcePath) => join(paths.artifactRepo, sourcePath)),
@@ -1826,7 +1848,7 @@ function statusAgainstPlan(plan, paths = operationPaths(plan), { requireCommitte
     ...(plan.target.exposure.global_projection === null ? [] : [plan.target.exposure.global_projection]),
     ...plan.agent_roots.map((root) => exposurePath(plan, root)),
   ]);
-  const nameCollisions = inspectManagedNameCollisions({ collectionId: plan.collection_id, home: plan.home, excludePaths: collisionExclusions });
+  const nameCollisions = inspectProfileCollisions({ collectionId: plan.collection_id, home: plan.home, members: plan.source.members, excludePaths: collisionExclusions });
   const managementAttention = nameCollisions
     .filter(({ kind, target_status: targetStatus }) => kind === 'symlink' && targetStatus === 'missing')
     .map(({ name, path, relation }) => ({

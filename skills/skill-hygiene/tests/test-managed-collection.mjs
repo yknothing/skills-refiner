@@ -877,6 +877,62 @@ test('historical V2 profile remains interpretable and V2 to V4 undo restores the
   assert.equal(undoManagedOperation({ home: fixture.home, operationId: first.operation_id, confirmation: first.operation_id }).status, 'RESTORED');
 });
 
+test('Better registry adds the Windows bundle, preserves unrelated copies and restores the fourteen-member plan', (t) => {
+  const { source, plan, fixture: { home, skillsRoot, agentRoots } } = planned(t);
+  const args = { collectionId: 'better-skills', sourceRoot: source, home };
+  const first = applyManagedPlan(plan, plan.plan_hash);
+  const name = 'bs-windows-health-audit';
+  const separate = join(skillsRoot, name);
+  mkdirSync(separate);
+  writeFileSync(join(separate, 'SKILL.md'), 'independent copy');
+  const registry = join(source, 'skills.json');
+  const original = readFileSync(registry);
+  const doc = JSON.parse(original);
+  doc.skills['self-developed'][name] = { path: 'skills/' + name + '/SKILL.md' };
+  writeFileSync(registry, JSON.stringify(doc));
+  const member = join(source, 'skills', name);
+  mkdirSync(join(member, 'scripts'), { recursive: true });
+  writeFileSync(join(member, 'SKILL.md'), '---\nname: ' + name + '\ndescription: Use when checking Windows.\n---\n[tool](scripts/check.sh)\n');
+  writeFileSync(join(member, 'scripts/check.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  const draft = reviewManagedChanges(args);
+  assert.equal(draft.next, 'review_draft');
+  assert.ok(draft.rows.some((r) => r.path === name + '/scripts/check.sh'));
+  commitManagedSource(source, 'register Windows audit');
+  const next = compileManagedPlan({ ...args, revision: managedRevision(source) });
+  assert.equal(next.source.members.length, 15);
+  assert.equal(next.preserved_collisions.find((r) => r.path === separate).disposition, 'preserve');
+  const second = applyManagedPlan(next, next.plan_hash);
+  const active = join(next.target.collection_root, name);
+  assert.equal(statusManagedCollection(args).member_count, 15);
+  assert.equal(reviewManagedChanges(args).next, 'aligned');
+  for (const root of agentRoots) {
+    assert.equal(readFileSync(join(root, 'better-skills', name, 'scripts/check.sh'), 'utf8'), '#!/bin/sh\n');
+  }
+  unlinkSync(join(active, 'scripts/check.sh'));
+  assert.equal(statusManagedCollection(args).status, 'DRIFTED');
+  repairManagedCollection({ ...args, confirmation: second.operation_id });
+  assert.ok(lstatSync(join(active, 'scripts/check.sh')).mode & 0o111);
+  assert.equal(statusManagedCollection(args).status, 'FILESYSTEM_READY');
+  doc.skills['self-developed'][name].path = 'skills/bs-goal-loop/SKILL.md';
+  writeFileSync(registry, JSON.stringify(doc));
+  commitManagedSource(source, 'redirect Windows registry entry');
+  assert.throws(() => compileManagedPlan({ ...args, revision: managedRevision(source) }),
+    { code: 'registry_profile_mismatch' });
+  assert.equal(reviewManagedChanges(args).head_registry_matches_profile, false);
+  writeFileSync(registry, original);
+  commitManagedSource(source, 'drop Windows registry entry');
+  assert.throws(() => compileManagedPlan({ ...args, revision: managedRevision(source) }),
+    { code: 'registry_profile_reduction' });
+  const reduced = reviewManagedChanges(args);
+  assert.equal(reduced.head_registry_matches_profile, true);
+  assert.equal(reduced.next, 'review_registry');
+  assert.equal(undoManagedOperation({ home, operationId: second.operation_id, confirmation: second.operation_id }).status, 'RESTORED');
+  assert.equal(statusManagedCollection(args).operation_id, first.operation_id);
+  assert.equal(statusManagedCollection(args).member_count, 14);
+  assert.equal(existsSync(active), false);
+  assert.equal(readFileSync(join(separate, 'SKILL.md'), 'utf8'), 'independent copy');
+});
+
 test('Better plans retain exact 12- and 13-member profiles when adding bs-goal-loop', (t) => {
   const { plan } = planned(t);
   assert.equal(plan.source.members.length, 14);

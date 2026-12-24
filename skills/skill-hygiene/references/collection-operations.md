@@ -35,7 +35,11 @@ to `--prepare`. It needs a local origin tracking ref containing HEAD. It prints
 a checked plan without publishing, registering or applying it. Follow the existing
 approval and transaction flow below, then repeat the review. For Better Skills,
 `review_registry` means the committed self-developed member set or entry paths
-differ from the packaging profile. Resolve that mismatch before planning. A dirty older
+differ from an approved packaging profile or would shrink the active set.
+New releases accept the exact 14-member registry or that same set with
+`bs-windows-health-audit` and its canonical path. Each draft, commit and
+installed generation uses its own member list. Restore a smaller generation
+through undo. Older profiles remain readable for recovery. A dirty older
 checkout can remain after a successful upgrade.
 
 Optional `--usage` requires sibling skill-debug and skills-panorama checkouts and
