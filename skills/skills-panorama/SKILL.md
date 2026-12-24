@@ -75,6 +75,32 @@ bash skills/skills-panorama/bin/skill-panorama.sh --compare-local BEFORE.json AF
 树和修订保持未知。一个目标可能关联多个入口，投影改指向要同时检查新旧目标。
 宿主证据仅代表报告记录的时间和环境，不代表当前加载、写入授权或交接成功。
 
+## 从版本计划核对历史发现
+
+从本机读取已保存的控制器记录与不可变探针。需要同一版本的相邻 `skill-hygiene` 和 Node 24。
+不读取会话正文，不运行 Agent，不写状态。用以下入口替代重新采集历史。两种输出均只写 stdout。
+
+```bash
+bash skills/skills-panorama/bin/skill-panorama.sh --history-local
+bash skills/skills-panorama/bin/skill-panorama.sh --history-local --evidence-dir DIR --html
+```
+
+仅在需要补充历史时传入已核实的私有目录，可重复指定。每个 DIR 必须包含 `SHA256SUMS`。
+只核对清单中本层的 `runtime-{codex,claude,cursor}.json`、`host-{codex,claude,cursor}.json`、
+`*-catalog.json` 和 `hosts.json`。摘要只能核对内容。独立目录无法证明已绑定版本。
+输出含真实目录、版本和宿主信息，不可分享或存入仓库。历史已知不完整时说明遗漏范围。
+
+- `skills-refiner.discovery-history.v1` 中 `operations` 按配置列出回执和分宿主的首次、末次及全部观测。
+  `versions` 保留集合计划、提交和已找到的生效时间，回滚、恢复、退役单列。旧指针不能恢复退役。
+- 仅在配置提交后、下次生效前关联，遇非提交后继提前截断。前测只取计划前同工作目录与同类会话。
+  名称变化只描述受管范围，Home 观测不能代替项目内观测。
+- Codex 核对禁用路径、配置及可比受管路径，Claude 核对计划链接及名称，Cursor 使用探针保存的预期且仅观察。
+  预期创建链接时，Claude 旧根摘要仅代表变更前。超时不算发现，进程非零与目录可解析分开记录。
+- `archives` 仅给出历史同名候选。镜像、隔离与普通目录不能替代带绑定的探针。
+  `coverage` 是原清单备注。`unassigned` 记录旧格式或落在窗口外的证据。没有后测保持待证。
+- 退出 0 表示完成历史核对，记录仍可能受阻。2 表示输入无效或校验失败，3 表示没有生效配置或运行环境不可用。
+  仅提供历史事实，不证明当前加载、正文读取、路由、交接、版本授权或任务成功。
+
 ## 比较全局来源与版本
 
 使用 Node 24 配合 `--governance --stdout-only` 生成一次私有 JSON 观察。指定

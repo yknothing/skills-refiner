@@ -372,3 +372,5 @@ export function renderComparisonHtml(result) {
     FOOTER: 'panorama-comparison.v1 · 仅供本机复核。来源不明或存在本地修改时，保留现状。', REPORT_JSON: scriptJson(comparison),
   });
 }
+
+export { facts, fillTemplate, html, scriptJson, timestamp };

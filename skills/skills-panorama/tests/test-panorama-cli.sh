@@ -353,5 +353,12 @@ compare_offline "$later" "$earlier" >/dev/null 2>&1
 assert_eq "reject reversed generations" 2 "$?"
 assert_true "offline mode does not create HOME" test ! -e "$SANDBOX/no-home"
 
+# A fresh HOME has no receipts. No wizard, no collection, no state writes.
+mkdir "$SANDBOX/history-home"
+history_json=$(HOME="$SANDBOX/history-home" "$PANORAMA_BIN" --history-local 2>/dev/null)
+assert_eq "no active receipt is degraded" 3 "$?"
+assert_json_variable "empty historical window" history_json \
+  'if (d.schema !== "skills-refiner.discovery-history.v1" || d.operations.length) process.exit(1)'
+assert_eq "no controller or panorama files created" "" "$(ls -A "$SANDBOX/history-home")"
 echo "Passed: $PASS  Failed: $FAIL"
 [ "$FAIL" -eq 0 ]

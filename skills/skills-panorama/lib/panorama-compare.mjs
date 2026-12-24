@@ -16,7 +16,7 @@ function requireFact(condition, code) {
 
 // JSON.parse checks the grammar, but discards earlier values of duplicate keys.
 // Walk the original tokens too, decoding escaped keys before checking uniqueness.
-function parseReport(bytes) {
+export function parseReport(bytes) {
   let text, doc;
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);

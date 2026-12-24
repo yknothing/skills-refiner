@@ -49,6 +49,7 @@ function printHelp() {
   --skip-provenance-tree  转发给 skill-scan（默认开启）
   --no-skip-provenance-tree  关闭上述加速
   --governance      核对所有已发现入口和技能目录的文件摘要
+  --history-local [--evidence-dir DIR] [--html]  只读本机控制器历史，按需补充带 SHA256SUMS 的目录
   --compare-local BEFORE AFTER [--html]  仅比较同一机器的两份私有报告，按时间先后，输出到 stdout
   --baseline <file> 与保留的全景 JSON 基线比较，自动启用 --governance
   --selection-policy <file> 按 Agent、名称、物理路径和目录摘要核对本地选择
@@ -77,6 +78,19 @@ export function parseArgv(argv) {
     hygieneRoot: null,
     help: false,
   };
+  if (argv.includes('--history-local')) {
+    const archives = [];
+    let format;
+    for (let i = 1; i < argv.length; i += 1) {
+      if (argv[i] === '--evidence-dir' && argv[i + 1] && !argv[i + 1].startsWith('-')) {
+        archives.push(resolve(argv[++i]));
+      } else if (!format && ['--json', '--html', '--stdout-only'].includes(argv[i])) {
+        format = argv[i];
+      } else throw new Error('历史核对仅接受 --history-local [--evidence-dir DIR] [--html]');
+    }
+    if (argv[0] !== '--history-local') throw new Error('历史核对不能与其他模式混用');
+    return { ...options, archives, stdoutOnly: true, html: format === '--html' };
+  }
   if (argv.includes('--compare-local')) {
     const [flag, before, after, format] = argv;
     if (flag !== '--compare-local' || !before || !after || before.startsWith('-') || after.startsWith('-')
@@ -235,6 +249,27 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
     return EXIT_CODES.ok;
   }
 
+  if (options.archives) {
+    try {
+      const { readHistoryInputs } = await import('./panorama-history-input.mjs');
+      const { buildHistory } = await import('./panorama-history.mjs');
+      const history = buildHistory(readHistoryInputs(process.env.HOME, options.archives));
+      const output = options.html
+        ? (await import('./panorama-history-html.mjs')).renderHistoryHtml(history)
+        : JSON.stringify(history, null, 2);
+      process.stdout.write(output + '\n');
+      if (!history.operations.some((o) => o.activation)) {
+        process.stderr.write('[DEGRADED] 缺少已提交的配置生效回执。\n');
+        return EXIT_CODES.collectorFailed;
+      }
+      return EXIT_CODES.ok;
+    } catch (error) {
+      const reason = error.code === 'ERR_MODULE_NOT_FOUND' ? 'requires_sibling_skill_hygiene'
+        : /^[a-z0-9_]+$/u.test(error.message) ? error.message : error.code ?? 'invalid_input';
+      process.stderr.write(`[ERROR] 无法验证控制器历史 (${reason})，未启动采集。\n`);
+      return EXIT_CODES.invalid;
+    }
+  }
   if (options.reports) {
     try {
       const { readComparison } = await import('./panorama-compare.mjs');
