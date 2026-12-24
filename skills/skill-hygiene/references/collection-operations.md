@@ -3,6 +3,45 @@
 Read this for declared managed collection upgrades, repair, recovery or undo.
 Command paths are relative to the installed `skill-hygiene` root.
 
+## Review local changes before and after maintenance
+
+From the reviewed repository checkout, use Python 3.10+ and the controller's Node 24.
+Pass one `--source ID=PATH` per checkout. Start with the working repository, even
+when the installed release came from another worktree.
+
+```bash
+python3 -IB bin/skill-review.py --source "langcraft=$SOURCE"
+python3 -IB bin/skill-review.py --source "langcraft=$SOURCE" --preserve "$NEW_PRIVATE_DIR"
+python3 -IB bin/skill-review.py --source "langcraft=$CLEAN_SUCCESSOR" --prepare langcraft
+```
+
+The review covers LangCraft skills and shared resources, Better Skills skills,
+manifest, pattern and research resources and pattern checker, and ProdCraft
+skills. Git-ignored untracked files and unrelated paths are outside this scope.
+ProdCraft V1 gets source and controller status only. Skip retired collections.
+Exit 3 indicates incomplete coverage. Resolve errors before proceeding.
+
+Preservation requires a new private directory outside Git and the skill store.
+It compares two reviews and writes SHA-256 blobs, then a manifest. The limit
+is 512 changed source paths per checkout and 16 MiB of unique bytes in total.
+Keep this private. Verify each digest before using a blob. Reconstruct the
+index and worktree separately against the recorded HEAD in a separate worktree,
+using the saved modes and Git status for deletions. Compare installation edits
+against the recorded operation separately. Never overwrite a live installation.
+
+For LangCraft and Better Skills, reconcile with the registered base and review
+changes in the source repository first. Supply only the clean successor checkout
+to `--prepare`. It needs a local origin tracking ref containing HEAD. It prints
+a checked plan without publishing, registering or applying it. Follow the existing
+approval and transaction flow below, then repeat the review. A dirty older
+checkout can remain after a successful upgrade.
+
+Optional `--usage` requires sibling skill-debug and skills-panorama checkouts and
+all managed sources for complete coverage. Run it in the workspace to review.
+Add `--html` for a private report. The command reads local history on demand
+and retains no raw sessions. An invocation matching the time window, entry
+path and archived instructions cannot prove the rest of a package was used.
+
 ## Managing declared physical collections
 
 Use `collection` for an artifact-set upgrade when several source-owned Skills

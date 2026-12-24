@@ -180,6 +180,9 @@ decisions and follow the same confirmation, partition and undo rules.
 For ordinary health review, continue with the scan and analysis below. Load
 specialized procedures only when the task needs them:
 
+- Before and after editing a managed skill, use the local review in
+  [collection operations](references/collection-operations.md) to distinguish
+  checkout changes from installation drift. Keep edits before planning.
 - For a declared physical collection upgrade, repair, recovery or undo, read
   [collection operations](references/collection-operations.md). It covers the
   managed profiles and the separate ProdCraft V1 compatibility path. Use the

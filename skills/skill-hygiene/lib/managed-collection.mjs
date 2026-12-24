@@ -1299,7 +1299,13 @@ export function reviewManagedChanges({ home, collectionId, sourceRoot }) {
   try {
     const revisionRoot = join(temp, 'revision');
     materializeGitRevision({ readObjects, revision: head, destination: revisionRoot, fail });
-    const registered = previewFiles(paths.artifactRepo, spec, join(temp, 'registered'));
+    // Baselines follow the validated generation, not today's packaging profile.
+    const registeredSpec = {
+      ...spec,
+      members: plan.source.members.map(({ name, source_path }) => ({ name, sourcePath: source_path })),
+      sharedPaths: plan.source.resources.map(({ source_path }) => source_path),
+    };
+    const registered = previewFiles(paths.artifactRepo, registeredSpec, join(temp, 'registered'));
     const committed = previewFiles(revisionRoot, spec, join(temp, 'committed'));
     const draft = previewFiles(sourceRoot, spec, join(temp, 'draft'));
     const fingerprint = (files) => sha256(Buffer.from(canonicalJson([...files])));

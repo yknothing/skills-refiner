@@ -95,6 +95,46 @@ test('review covers local-only drift, conflicting drafts, capture, publication a
   assert.equal(readFileSync(file, 'utf8'), change);
 });
 
+test('local review preserves both Git layers, untracked and installed edits, then prepares only a tracked successor', (t) => {
+  const { root, source, fixture: { home }, plan } = planned(t, 'langcraft');
+  const active = applyManagedPlan(plan, plan.plan_hash);
+  const review = (...opts) => spawnSync('python3', ['-IB', fileURLToPath(new URL('../bin/skill-review.py', import.meta.url)),
+    '--source', 'langcraft=' + source, ...opts], { encoding: 'utf8', env: { ...process.env, HOME: home, SKILLS_REFINER_NODE_BIN: process.execPath } });
+  const skill = join(source, 'skills/langcraft-router/SKILL.md');
+  const extra = join(source, 'skills/langcraft-router/notes.md');
+  const live = join(plan.target.collection_root, 'langcraft/SKILL.md');
+  const original = readFileSync(skill, 'utf8');
+  writeFileSync(skill, original + 'staged');
+  assert.equal(spawnSync('/usr/bin/git', ['-C', source, 'add', '--', skill]).status, 0);
+  writeFileSync(skill, original + 'draft');
+  writeFileSync(live, original + 'installed');
+  writeFileSync(extra, 'untracked');
+  const dir = join(root, 'private');
+  const result = review('--preserve', dir);
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json')));
+  const row = manifest.collections.find((r) => r.collection === 'langcraft');
+  const file = (entry) => readFileSync(join(dir, entry.sha256), 'utf8');
+  assert.equal(row.next, 'preserve_installed');
+  assert.equal(file(row.source_edits.find((e) => e.status === 'MM').index), original + 'staged');
+  assert.equal(file(row.source_edits.find((e) => e.status === 'MM').worktree), original + 'draft');
+  assert.equal(file(row.source_edits.find((e) => e.status === '??').worktree), 'untracked');
+  assert.equal(file(row.installation_edits[0].version), original + 'installed');
+  assert.equal(readFileSync(live, 'utf8'), original + 'installed');
+  assert.notEqual(review('--preserve', dir).status, 0);
+  assert.notEqual(review('--prepare', 'langcraft').status, 0);
+  writeFileSync(live, original);
+  commitManagedSource(source, 'reviewed successor');
+  attestManagedRevision(source);
+  const successor = review('--prepare', 'langcraft');
+  assert.equal(successor.status, 0, successor.stderr);
+  const candidate = JSON.parse(successor.stdout);
+  validateManagedPlan(candidate);
+  assert.equal(candidate.predecessor.operation_id, active.operation_id);
+  assert.equal(candidate.source.revision, managedRevision(source));
+  assert.equal(statusManagedCollection({ home, collectionId: 'langcraft' }).operation_id, active.operation_id);
+});
+
 test('review uses deployed paths and rejects unsafe inputs and different repositories', (t) => {
   const { source, plan, fixture: { home } } = planned(t, 'better-skills');
   applyManagedPlan(plan, plan.plan_hash);
