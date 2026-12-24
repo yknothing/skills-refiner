@@ -165,6 +165,77 @@ test('standalone and mirror catalogs cannot satisfy profile checks or supply act
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+function replay(name, data) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'history-')));
+  try {
+    const bytes = JSON.stringify(data);
+    writeFileSync(join(root, name), bytes);
+    writeFileSync(join(root, 'SHA256SUMS'), `${sha256(bytes).slice(7)}  ${name}\n`);
+    return buildHistory(readHistoryInputs(root, [root]));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test('blocked discovery is unknown, a native menu does not bind a deployment', () => {
+  const doc = {
+    schema_version: 'skills-refiner.native-catalog.v1', source: 'native_skills_menu', host: 'cursor',
+    cwd: '/work', at: time(8), build: 'test', outcome: 'blocked', rows: [], menu: { rows: 0, rejected: [] },
+    probe_result: { execution: { outcome: 'exit_nonzero', exit_code: 20 },
+      decoding: { outcome: 'invalid', error_code: 'menu_login_required' } },
+    binding: 'unbound', body_access: 'unverified', usage: 'unverified',
+  };
+  const read = () => replay('cursor-catalog.json', doc);
+  assert.equal(read().archives[0].count, null);
+  assert.match(renderHistoryHtml(read()), /等待登录/u);
+  doc.rows = [{ name: 'test' }];
+  assert.throws(read, /invalid_native_catalog/u);
+  doc.outcome = 'pass';
+  doc.probe_result = { execution: { outcome: 'exit_zero', exit_code: 0 }, decoding: { outcome: 'parsed' } };
+  doc.menu.rows = 2;
+  assert.equal(read().archives[0].count, 1);
+  assert.equal(read().operations.length, 0);
+  doc.usage = 'invoked';
+  assert.throws(read, /invalid_native_catalog/u);
+});
+
+test('isolated attempts count once and do not promote body access to task usage', () => {
+  const sample = { body: true, marker: true };
+  const history = replay('claude-isolated-body.json', {
+    method: 'native explicit invocation with local rejecting endpoint',
+    sha256: 'a'.repeat(64), responses: [sample, sample], exit: 1,
+  });
+  assert.equal(history.bodies.length, 1);
+  assert.equal(history.bodies[0].body, 'observed');
+  assert.equal(history.bodies[0].usage, 'unverified');
+  assert.equal(history.invocations.length, 0);
+  assert.match(renderHistoryHtml(history), /隔离显式调用/u);
+  assert.throws(() => replay('pi-body.json', [{ full: true, name: 'x' }]), /invalid_body_digest/u);
+});
+
+test('Skill tool results must match the session, workspace, call and order', () => {
+  const read = (...events) => replay('claude-skill-events.json', events);
+  const start = { sessionId: 'private-id', cwd: '/work', timestamp: time(5), type: 'assistant',
+    message: { content: [{ type: 'tool_use', name: 'Skill', id: 'call', input: { skill: 'tool' } }] } };
+  const block = { type: 'tool_result', tool_use_id: 'call', is_error: false };
+  const end = { ...start, timestamp: time(6), type: 'user', message: { content: [block] } };
+  const ok = read(start, end);
+  assert.equal(ok.invocations[0].usage, 'invoked');
+  assert.equal(ok.bodies.length, 0);
+  assert.doesNotMatch(renderHistoryHtml(ok), /private-id/u);
+  assert.equal(read(start).invocations[0].usage, 'requested');
+  for (const patch of [{ sessionId: 'other' }, { cwd: '/other' }, { timestamp: time(4) }]) {
+    assert.throws(() => read(start, { ...end, ...patch }), /unmatched_skill_result/u);
+  }
+  assert.throws(() => read(start, end, end), /unmatched_skill_result/u);
+  block.tool_use_id = 'wrong';
+  assert.throws(() => read(start, end), /unmatched_skill_result/u);
+  block.tool_use_id = 'call';
+  block.is_error = true;
+  const failed = read(start, end);
+  assert.equal(failed.invocations[0].usage, 'failed');
+  assert.throws(() => buildHistory({ ...fixture(), invocations: [...ok.invocations, ...failed.invocations] }),
+    /contradictory_skill_events/u);
+});
+
 test('read-only CLI is exclusive and the no-script page escapes hostile historical values', () => {
   for (const args of [['--share'], ['--copy-cwd'], ['--agents', 'all'], ['--evidence-dir'], ['--html', '--json']]) {
     assert.throws(() => parseArgv(['--history-local', ...args]));

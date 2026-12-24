@@ -1,7 +1,7 @@
 // Only controller metadata and explicitly selected, checksummed observation files.
 // Saved paths inside reports are data, never additional input locations.
 import { lstatSync, readdirSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { readBounded } from './panorama-governance.mjs';
 import { parseReport } from './panorama-compare.mjs';
 import { readRuntimeProfileReceipt } from '../../skill-hygiene/lib/runtime-profile.mjs';
@@ -47,12 +47,98 @@ function readRelease(home, dir, collection, id, read, receipts) {
   };
 }
 
-function readArchive(dir, read, addProbe, archives, coverage, releases) {
+function readBody(name, data, source) {
+  const host = name.split('-')[0];
+  const isolated = name.endsWith('-isolated-body.json');
+  const method = isolated ? 'isolated_invocation' : 'body_read';
+  const samples = host === 'pi' ? data : [data];
+  check(Array.isArray(samples) && samples.length > 0 && samples.length <= 4096, 'invalid_body_samples');
+  return samples.map((sample) => {
+    const digest = host === 'pi' ? sample.body_sha256 : sample.sha256;
+    check(typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest), 'invalid_body_digest');
+    if (host === 'pi') check(typeof sample.name === 'string' && /^[\w.:-]{1,256}$/u.test(sample.name), 'invalid_body_name');
+    if (isolated) {
+      check(sample.method === 'native explicit invocation with local rejecting endpoint'
+        && Array.isArray(sample.responses) && Number.isInteger(sample.exit), 'invalid_isolated_capture');
+    } else check(typeof sample.full === 'boolean', 'invalid_body_capture');
+    // One invocation can retry the same request. It is never several independent uses.
+    const loaded = isolated ? sample.responses.some((r) => r?.body === true && r.marker === true)
+      : sample.full;
+    return {
+      host, source, method, digest, name: host === 'pi' ? sample.name : null,
+      body: loaded ? 'observed' : 'unverified', usage: 'unverified',
+      exit: isolated ? sample.exit : null,
+    };
+  });
+}
+
+function nativeDetails(data, host) {
+  if (data.schema_version !== 'skills-refiner.native-catalog.v1') return null;
+  const { execution, decoding } = data.probe_result ?? {};
+  const passed = data.outcome === 'pass';
+  const source = { claude: 'native_init', codex: 'native_prompt', cursor: 'native_skills_menu' }[host];
+  check(source && data.source === source && data.host === host && data.binding === 'unbound'
+    && data.body_access === 'unverified' && data.usage === 'unverified'
+    && ['pass', 'blocked', 'unsupported'].includes(data.outcome)
+    && typeof data.build === 'string' && data.build.length <= 300
+    && typeof data.cwd === 'string' && data.cwd.length <= 4096
+    && typeof data.at === 'string' && new Date(data.at).toISOString() === data.at
+    && execution && decoding && passed === (execution.outcome === 'exit_zero' && decoding.outcome === 'parsed')
+    && (!passed || (execution.exit_code === 0 && decoding.error_code == null))
+    && data.rows.length <= 4096 && data.rows.every((row) => row.name && row.enabled !== false)
+    && (!passed || host !== 'codex' || data.rows.length > 0)
+    && (passed || data.rows.length === 0), 'invalid_native_catalog');
+  const menu = data.menu;
+  if (host === 'cursor') check(Number.isInteger(menu?.rows) && Array.isArray(menu.rejected)
+    && menu.rows >= data.rows.length + menu.rejected.length && menu.rows <= 4096
+    && (passed ? menu.rows > 0 : menu.rows === 0), 'invalid_native_menu');
+  return {
+    build: data.build, cwd: data.cwd, outcome: data.outcome,
+    exit: execution.exit_code, failure: execution.failure_class, error: decoding.error_code,
+    rows: host === 'cursor' ? menu.rows : data.rows.length,
+    rejected: host === 'cursor' ? menu.rejected.length : 0,
+    body: 'unverified', usage: 'unverified',
+  };
+}
+
+// Explicit metadata extracts only. Never follow a path into a session log.
+function skillCalls(events, source) {
+  check(Array.isArray(events) && events.length <= 4096, 'invalid_skill_events');
+  const calls = new Map();
+  const identifier = (v) => typeof v === 'string' && /^[\w.-]{1,256}$/u.test(v);
+  for (const e of events) {
+    const block = e?.message?.content?.[0];
+    const start = e?.type === 'assistant' && block?.type === 'tool_use' && block.name === 'Skill';
+    const end = e?.type === 'user' && block?.type === 'tool_result';
+    const id = start ? block.id : block?.tool_use_id;
+    check((start || end) && e.message.content.length === 1 && e.isSidechain !== true
+      && identifier(id) && identifier(e.sessionId)
+      && typeof e.cwd === 'string' && e.cwd.startsWith('/') && e.cwd.length <= 4096
+      && typeof e.timestamp === 'string' && new Date(e.timestamp).toISOString() === e.timestamp,
+    'invalid_skill_event');
+    const key = sha256(JSON.stringify([e.sessionId, e.cwd, id]));
+    if (start) {
+      const name = block.input?.skill;
+      check(!calls.has(key) && typeof name === 'string' && /^[\w.:-]{1,256}$/u.test(name), 'invalid_skill_call');
+      calls.set(key, { host: 'claude', name, cwd: e.cwd, at: e.timestamp, source,
+        id: key, usage: 'requested', completed: null });
+    } else {
+      const call = calls.get(key);
+      check(call && !call.completed && e.timestamp >= call.at && typeof block.is_error === 'boolean',
+        'unmatched_skill_result');
+      call.completed = e.timestamp;
+      call.usage = block.is_error ? 'failed' : 'invoked';
+    }
+  }
+  return [...calls.values()];
+}
+
+function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations) {
   list(dir);
   const sums = new TextDecoder('utf-8', { fatal: true }).decode(read(join(dir, 'SHA256SUMS')));
   const selected = new Set();
   for (const line of sums.split(/\r?\n/u)) {
-    const match = /^([a-f0-9]{64})  ((?:(?:runtime|host)-(?:claude|codex|cursor)|[a-z0-9-]+-catalog|hosts)\.json)$/u.exec(line);
+    const match = /^([a-f0-9]{64})  ((?:(?:runtime|host)-(?:claude|codex|cursor)|[a-z0-9-]+-catalog|(?:pi|kilo|(?:claude|codex)-isolated)-body|claude-skill-events|hosts)\.json)$/u.exec(line);
     if (!match) continue;
     const [, hash, name] = match;
     check(!selected.has(name), 'duplicate_archive_record');
@@ -60,7 +146,11 @@ function readArchive(dir, read, addProbe, archives, coverage, releases) {
     const bytes = read(join(dir, name));
     check(sha256(bytes) === `sha256:${hash}`, 'archive_hash_mismatch');
     const data = parseReport(bytes);
-    if (name === 'hosts.json') {
+    if (name === 'claude-skill-events.json') {
+      invocations.push(...skillCalls(data, hash));
+    } else if (name.endsWith('-body.json')) {
+      bodies.push(...readBody(name, data, hash));
+    } else if (name === 'hosts.json') {
       const rows = Array.isArray(data) ? data : data.hosts;
       check(Array.isArray(rows), 'invalid_host_inventory');
       for (const r of rows) {
@@ -72,6 +162,7 @@ function readArchive(dir, read, addProbe, archives, coverage, releases) {
       const rows = Array.isArray(data) ? data : data.rows;
       check((!data.host || data.host === host) && Array.isArray(rows)
         && rows.every((r) => typeof r?.name === 'string' && r.name.length <= 512), 'invalid_catalog');
+      const native = nativeDetails(data, host);
       const enabled = rows.filter((r) => r.enabled !== false);
       const seen = new Set(enabled.map((r) => r.name));
       const at = !Array.isArray(data) && typeof data.at === 'string'
@@ -86,7 +177,8 @@ function readArchive(dir, read, addProbe, archives, coverage, releases) {
       archives.push({
         host, at, source: hash, scope: host.endsWith('-mirror') ? 'mirror'
           : host.endsWith('-isolated') ? 'isolated' : 'unbound',
-        count: seen.size, disabled: rows.length - enabled.length,
+        ...(native ? { native, archive: basename(dir), names: [...seen].sort() } : {}),
+        count: native && native.outcome !== 'pass' ? null : seen.size, disabled: rows.length - enabled.length,
         candidates: [...candidates.values()].map((r) => ({
           collection: r.collection, operation: r.operation, revision: r.revision,
           sameNames: r.members.filter((n) => seen.has(n)),
@@ -170,6 +262,8 @@ export function readHistoryInputs(home, directories = []) {
   }
   const archives = [];
   const coverage = [];
-  for (const dir of new Set(directories)) readArchive(dir, read, addProbe, archives, coverage, releases);
-  return { profiles, releases, evidence: [...byId.values()], archives, coverage };
+  const bodies = [];
+  const invocations = [];
+  for (const dir of new Set(directories)) readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations);
+  return { profiles, releases, evidence: [...byId.values()], archives, coverage, bodies, invocations };
 }

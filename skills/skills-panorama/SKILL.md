@@ -87,7 +87,21 @@ bash skills/skills-panorama/bin/skill-panorama.sh --history-local --evidence-dir
 
 仅在需要补充历史时传入已核实的私有目录，可重复指定。每个 DIR 必须包含 `SHA256SUMS`。
 只核对清单中本层的 `runtime-{codex,claude,cursor}.json`、`host-{codex,claude,cursor}.json`、
-`*-catalog.json` 和 `hosts.json`。摘要只能核对内容。独立目录无法证明已绑定版本。
+`*-catalog.json`、`hosts.json` 和下述可选记录。摘要只核对内容，不能证明来源可信或版本绑定。
+独立目录可由同级 `skill-hygiene/bin/skills-refiner runtime discover --adapter claude --json`
+生成，支持 codex、claude、cursor。保持工作目录与 PATH，单独设置 `SKILLS_REFINER_NODE_BIN`。
+在专用私有目录使用 `--output DIR/claude-catalog.json`，按宿主命名，并在 DIR 中执行
+`shasum -a 256 -- *-catalog.json > SHA256SUMS`（仅新目录）。目录查询返回 10 时查看
+`outcome`。受阻时名称数未知，不得把独立目录交给 `runtime record`。
+
+- `bodies` 单列 `pi-body.json`、`kilo-body.json` 和 `{codex,claude}-isolated-body.json`
+  的正文摘要及读取结果。隔离调用的多次请求合并为一条，缺少身份时不猜测名称。
+- `invocations` 仅接受显式选择的 `claude-skill-events.json` 元数据数组。只保留主会话的
+  `sessionId`、`cwd`、UTC 毫秒 `timestamp`、`type` 与单项 `message.content`。
+  assistant 的 `tool_use` 保留 `name=Skill`、`id` 和 `input.skill`，user 的 `tool_result`
+  保留 `tool_use_id` 和布尔 `is_error`。不传原始会话、参数正文或结果正文。
+  同会话、目录、调用 ID 且先请求后返回，才区分成功和失败。仅有请求不算成功。
+  不自动采集会话。没有事件保持待证，工具返回成功也不证明任务完成。
 输出含真实目录、版本和宿主信息，不可分享或存入仓库。历史已知不完整时说明遗漏范围。
 
 - `skills-refiner.discovery-history.v1` 中 `operations` 按配置列出回执和分宿主的首次、末次及全部观测。

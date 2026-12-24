@@ -3,7 +3,7 @@ import { facts, fillTemplate, html, scriptJson, timestamp } from './panorama-htm
 const label = {
   path_match: '目录路径一致', name_only: '仅名称一致', blocked: '探针受阻', missing: '无后测',
   unbound: '环境或版本不符', review: '目录有差异', inactive: '未确认生效',
-  mirror: '镜像目录', isolated: '隔离目录', archive: '独立目录', retry: '多次观测',
+  usage: '任务调用', native: '原生目录查询', body: '正文核对', mirror: '镜像目录', isolated: '隔离目录', archive: '独立目录', retry: '多次观测',
 };
 const basis = {
   enabled_members: '集合成员扣除 Codex 禁用路径', planned_links: 'Claude 计划链接',
@@ -17,6 +17,7 @@ function renderAttempt(t, i) {
   return `<section class="variant"><h3>${i ? `第 ${i + 1} 次` : '首次'} · ${label[t.status]}</h3>
     ${facts([['观测时间', timestamp(t.at)], ['构建', t.build], ['工作目录', t.cwd],
       ['执行与解析', [t.execution, t.failure, t.decode].join(' / ')], ['进程退出码', t.exitCode ?? '未取得'],
+      ['解码问题', t.decodeError ?? '无'], ['正文加载', '未验证'], ['任务使用', '未验证'],
       ['目录名称数', t.status === 'blocked' ? '探针受阻，不计入发现' : t.rawCount],
       ['受管名称', t.observed ? t.observed.length : '待证'], ['根目录核对', t.rootComparison],
       ['关联限制', names(t.issues)], ['未发现', names(t.missing)], ['额外发现', names(t.extra)],
@@ -60,7 +61,52 @@ function hostCard(o, host) {
   };
 }
 
+function usageCard(call) {
+  const status = { invoked: '工具返回成功', failed: '工具返回失败', requested: '只有调用请求' }[call.usage];
+  return {
+    host: call.host, title: `${call.host} · ${call.name}`, sub: timestamp(call.at),
+    status, tags: ['usage'], review: call.usage !== 'invoked', search: JSON.stringify(call),
+    body: `<p class="notice">只核对归档中同一会话、工作目录和调用编号的 Skill 工具事件。工具成功不证明正文版本、指令遵循或任务完成。</p>
+      ${facts([['调用状态', status], ['工作目录', call.cwd], ['请求时间', timestamp(call.at)],
+        ['返回时间', timestamp(call.completed)], ['调用摘要', call.id], ['文件摘要', call.source]])}`,
+  };
+}
+
+function bodyCard(b) {
+  const isolated = b.method === 'isolated_invocation';
+  const kind = isolated ? '隔离显式调用' : '正文读取记录';
+  const state = b.body === 'observed' ? '观察到正文' : '正文待证';
+  return {
+    host: b.host, title: `${b.host} · ${b.name ?? b.digest.slice(0, 12)}`, sub: kind,
+    status: state, tags: ['body'], review: b.body !== 'observed', search: JSON.stringify(b),
+    body: `<p class="notice">归档仅说明该次读取。没有同一真实任务中的调用与结果证据，不能推断日常使用、指令遵循或任务成功。</p>
+      ${facts([['来源', kind], ['技能', b.name ?? '无名称记录'], ['正文加载', state],
+        ['任务使用', '未验证'], ['正文摘要', b.digest], ['文件摘要', b.source],
+        ...(isolated ? [['隔离进程退出码', b.exit]] : [])])}`,
+  };
+}
+
 function archiveCard(item) {
+  const n = item.native;
+  if (n) {
+    const ok = n.outcome === 'pass';
+    const failure = n.error === 'menu_login_required' ? '等待登录'
+      : n.error === 'menu_confirmation_required' ? '等待用户确认'
+        : n.failure === 'permission_denied' ? '权限受限' : '探针受阻';
+    return {
+      host: item.host, title: `${item.host} · ${timestamp(item.at)}`,
+      sub: `${item.archive} · ${ok ? item.count + ' 个不同名称 · ' : ''}${n.build}`,
+      status: ok ? '已发现 · 未绑定版本' : failure, tags: ok ? ['native'] : ['native', 'blocked'],
+      review: !ok || n.rejected > 0, search: JSON.stringify(item),
+      body: `<p class="notice">本次查询独立于控制器。名称相同不能确认部署版本、加载路径或使用情况。</p>
+        ${facts([['归档目录', item.archive], ['构建', n.build], ['工作目录', n.cwd], ['目录发现', ok ? '完整返回' : failure],
+          ['进程退出码', n.exit ?? '未取得'], ['执行问题', n.failure], ['解码问题', n.error ?? '无'],
+          ['目录行数', ok ? n.rows : '无法判定'], ['不同名称', item.count ?? '无法判定'],
+          ['解析失败行数', ok ? n.rejected : '无法判定'], ['正文加载', '未验证'], ['任务使用', '未验证'],
+          ['文件摘要', item.source]])}
+        ${ok ? `<details class="evidence"><summary>查看本次名称</summary><p>${html(names(item.names))}</p></details>` : ''}`,
+    };
+  }
   const tag = item.scope === 'unbound' ? 'archive' : item.scope;
   return {
     host: item.host, title: `${item.host} · ${timestamp(item.at)}`, sub: `${item.count} 个不同名称`,
@@ -75,19 +121,22 @@ function archiveCard(item) {
 export function renderHistoryHtml(history) {
   const ops = history.operations.toReversed();
   const hosts = ops.flatMap((o) => o.hosts.map((host) => hostCard(o, host)));
-  const cards = [...hosts, ...history.archives.map(archiveCard)];
+  const native = history.archives.filter((a) => a.native).sort((a, b) => b.at.localeCompare(a.at));
+  const other = history.archives.filter((a) => !a.native);
+  const cards = [...native.map(archiveCard), ...hosts, ...history.invocations.map(usageCard), ...history.bodies.map(bodyCard), ...other.map(archiveCard)];
   const attempts = ops.flatMap((o) => o.hosts.flatMap((h) => h.attempts));
   const agents = [...new Set(cards.map((r) => r.host))].sort();
   const stats = [
     [ops.filter((o) => o.activation).length, '生效配置'], [history.versions.length, '集合计划 · 含回退'],
     [attempts.length, '窗口内探针'], [attempts.filter((r) => r.status === 'blocked').length, '受阻记录'],
-    [history.archives.length, '独立目录'],
+    [history.archives.length, '独立查询与目录'], [history.bodies.length, '正文核对记录'],
+    [history.invocations.length || '待证', '任务调用记录'],
   ];
   return fillTemplate({
     TITLE: '技能全景 · 发布与发现', HEADING: '发布与发现', SUBTITLE: '核对版本计划、生效回执与各 Agent 的历史目录。',
-    SNAPSHOT_LABEL: '私有 · 离线历史', STAMP: '按配置生效时间倒序',
+    SNAPSHOT_LABEL: '私有 · 离线历史', STAMP: '独立查询与配置历史分列',
     STATS: stats.map(([n, text]) => `<div class="stat"><strong>${n}</strong><span>${text}</span></div>`).join(''),
-    NOTICE: '<p class="notice">历史观测只证明当时的目录。失败和重试分别保留，不能由名称或路径推断正文、路由及任务成功。</p>',
+    NOTICE: '<p class="notice">先核对目录发现，再核对正文加载和任务使用。独立查询不绑定版本。隔离调用和正文读取均不能证明实际任务采用了技能。</p>',
     SCOPE_LABEL: '查看全部集合版本、回退和未归入窗口的记录',
     GAP_COUNTS: history.versions.toReversed().map((v) => `<details class="evidence"><summary>${html(v.collection)} · ${html(v.revision.slice(0, 12))} · ${html(v.state)} · ${timestamp(v.createdAt)}</summary>
       ${facts([['操作号', v.operation], ['生效回执', timestamp(v.activatedAt)], ['提交时间', timestamp(v.committedAt)],

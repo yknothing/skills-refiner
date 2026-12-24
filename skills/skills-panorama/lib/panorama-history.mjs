@@ -87,7 +87,8 @@ function attempt(plan, e, releases, prior) {
   return {
     at: e.observed_at, evidence: e.evidence_id, cwd: e.probe.cwd, session: e.probe.session_kind,
     build: e.probe.runtime_build, execution: execution.outcome, failure: execution.failure_class,
-    decode: e.probe_result.decoding.outcome, status, issues, identity: c.identity_capability,
+    decode: e.probe_result.decoding.outcome, decodeError: e.probe_result.decoding.error_code ?? null,
+    body: 'unverified', usage: 'unverified', status, issues, identity: c.identity_capability,
     exitCode: execution.exit_code ?? null, rawCount: c.observed_count ?? null,
     rootComparison: e.probe.adapter_id === 'claude' && plan.claude.links.some((l) => l.before === 'missing')
       ? 'pre_apply_roots_only' : e.probe.adapter_id === 'cursor' ? 'observe_only' : 'checked',
@@ -105,7 +106,7 @@ function attempt(plan, e, releases, prior) {
 
 // Inputs have already passed controller validation. Windows end even at an
 // uncommitted successor: conservatively stop attributing subsequent evidence.
-export function buildHistory({ profiles, releases, evidence, archives = [], coverage = [] }) {
+export function buildHistory({ profiles, releases, evidence, archives = [], coverage = [], bodies = [], invocations = [] }) {
   const orderedProfiles = [...profiles].sort((a, b) => a.plan.generated_at.localeCompare(b.plan.generated_at));
   const probes = evidence.filter((e) => e.schema_version.endsWith('.v2')).sort(ordered);
   const used = new Set();
@@ -146,5 +147,18 @@ export function buildHistory({ profiles, releases, evidence, archives = [], cove
     reason: e.schema_version.endsWith('.v1') ? 'legacy' : 'outside_window',
   }));
   const versions = [...releases.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  return { schema: 'skills-refiner.discovery-history.v1', operations, versions, unassigned, archives, coverage };
+  const calls = new Map();
+  for (const item of invocations) {
+    const old = calls.get(item.id);
+    if (old && (item.name !== old.name || item.at !== old.at
+        || (old.completed && item.completed && (old.completed !== item.completed || old.usage !== item.usage)))) {
+      throw new Error('contradictory_skill_events');
+    }
+    if (!old?.completed) calls.set(item.id, item);
+  }
+  const uniqueBodies = new Map(bodies.map((b) => [JSON.stringify(b), b]));
+  return {
+    schema: 'skills-refiner.discovery-history.v1', operations, versions, unassigned, archives, coverage,
+    bodies: [...uniqueBodies.values()], invocations: [...calls.values()],
+  };
 }
