@@ -102,7 +102,22 @@ sr_agent_skill_dirs() {
 .opencode/skills
 EOF
         if [ -n "$home_dir" ] && [ -d "$home_dir" ]; then
+            # Named multi-level roots only. Backups and arbitrary config
+            # descendants are not live distribution surfaces.
             local root
+            for root in .pi/agent/skills \
+                .config/agents/skills \
+                .config/devin/skills \
+                .config/github-copilot/skills \
+                .config/opencode/skills \
+                .gemini/antigravity/skills \
+                .gemini/antigravity-ide/skills \
+                .gemini/config/skills \
+                .trae/builtin_skills \
+                .manus/user-skills; do
+                [ -d "$home_dir/$root" ] || continue
+                printf '%s\n' "$root"
+            done
             for root in "$home_dir"/.[!.]*/skills; do
                 [ -d "$root" ] || continue
                 printf '%s\n' "${root#"$home_dir"/}"

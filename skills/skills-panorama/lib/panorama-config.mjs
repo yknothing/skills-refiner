@@ -83,7 +83,8 @@ export function agentsFromTopology(topology) {
   const byLoc = new Map(DEFAULT_AGENT_COVERAGE.map((item) => [item.location, item]));
   return Object.keys(topology ?? {})
     .filter((location) => location !== SOURCE_STORE_LOCATION)
-    .filter((location) => location.endsWith('/skills') || location.includes('/skills'))
+    .filter((location) => location.endsWith('/skills') || location.includes('/skills')
+      || ['.trae/builtin_skills', '.manus/user-skills'].includes(location))
     .sort()
     .map((location) => {
       if (byLoc.has(location)) return { ...byLoc.get(location) };

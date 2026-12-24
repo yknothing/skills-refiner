@@ -377,7 +377,18 @@ static const char *relative_to_home(const char *home, const char *path) {
     return path + home_length + 1U;
 }
 
+static int nested_projection_root(const char *relative) {
+    return relative != NULL && (strcmp(relative, ".pi/agent/skills") == 0
+        || strcmp(relative, ".config/agents/skills") == 0
+        || strcmp(relative, ".config/devin/skills") == 0
+        || strcmp(relative, ".config/github-copilot/skills") == 0
+        || strcmp(relative, ".config/opencode/skills") == 0
+        || strcmp(relative, ".gemini/antigravity/skills") == 0
+        || strcmp(relative, ".gemini/antigravity-ide/skills") == 0);
+}
+
 static int allowed_active_root(const char *home, const char *active_root) {
+    if (nested_projection_root(relative_to_home(home, active_root))) return 1;
     static const char *allowed[] = {
         ".warp/skills",
         ".agents/skills",
@@ -3702,6 +3713,25 @@ static int reconcile_entry(const char *home_path, const char *active_root,
     return 0;
 }
 
+// A nested consumer may only retire a same-name link into an existing
+// store with a missing immediate child. Do not follow intermediary links.
+static int missing_projection(int home_fd, const char *home, int fd, const char *name, const char *leaf) {
+    char raw[PATH_MAX + 1], absolute[PATH_MAX], relative[PATH_MAX];
+    ssize_t n = readlinkat(fd, name, raw, PATH_MAX);
+    if (n <= 0 || n >= PATH_MAX) return 0;
+    raw[n] = '\0';
+    int a = snprintf(absolute, sizeof(absolute), "%s/.agents/skills/%s", home, leaf);
+    int r = snprintf(relative, sizeof(relative), "../../../.agents/skills/%s", leaf);
+    if (a <= 0 || r <= 0 || (size_t)a >= sizeof(absolute) || (size_t)r >= sizeof(relative)
+        || (strcmp(raw, absolute) != 0 && strcmp(raw, relative) != 0)) return 0;
+    int store = open_relative_directory(home_fd, ".agents/skills", 0, 0);
+    if (store < 0) return 0;
+    struct stat s;
+    int missing = fstatat(store, leaf, &s, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+    close(store);
+    return missing;
+}
+
 static int rename_exclusive(const char *home_path, const char *active_root, const char *entry_path,
                             const char *destination_relative, const char *destination_leaf,
                             const char *expected_device, const char *expected_inode,
@@ -3852,6 +3882,13 @@ static int rename_exclusive(const char *home_path, const char *active_root, cons
         close(destination_fd);
         close(home_fd);
         return emit_error("authoring_source_changed");
+    }
+    if (nested_projection_root(active_relative)
+        && !missing_projection(home_fd, home_path, source_fd, source_leaf, source_leaf)) {
+        close(source_fd);
+        close(destination_fd);
+        close(home_fd);
+        return emit_error("nested_projection_changed");
     }
     close(home_fd);
     int rename_result = renameatx_np(source_fd, source_leaf, destination_fd, destination_leaf, RENAME_EXCL);
@@ -4024,6 +4061,13 @@ static int restore_exclusive(const char *home_path, const char *active_root,
         close(destination_fd);
         close(home_fd);
         return emit_error("authoring_source_changed");
+    }
+    if (nested_projection_root(active_relative)
+        && !missing_projection(home_fd, home_path, source_fd, payload_leaf, destination_leaf)) {
+        close(source_fd);
+        close(destination_fd);
+        close(home_fd);
+        return emit_error("nested_projection_changed");
     }
     close(home_fd);
     int renamed = renameatx_np(
@@ -4529,6 +4573,9 @@ static int collection_replace_file_cas_v1(
         int closed = close(temporary_fd) == 0;
         if (!durable || !closed) result = -1;
     }
+    /* Serialize the last compare and rename, including competing stale-lock takeovers.
+       Lock the stable parent, since the destination inode changes on publication. */
+    if (result == 0 && flock(parent_fd, LOCK_EX | LOCK_NB) != 0) result = -2;
     struct stat revalidated;
     int recheck_fd = result == 0 ? openat(parent_fd, leaf, O_RDONLY | O_NOFOLLOW) : -1;
     char recheck_hash[SHA256_HEX_BYTES];

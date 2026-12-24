@@ -3,6 +3,51 @@
 Read this for declared managed collection upgrades, repair, recovery or undo.
 Command paths are relative to the installed `skill-hygiene` root.
 
+## Review local changes before and after maintenance
+
+From the reviewed repository checkout, use Python 3.10+ and the controller's Node 24.
+Pass one `--source ID=PATH` per checkout. Start with the working repository, even
+when the installed release came from another worktree.
+
+```bash
+python3 -IB bin/skill-review.py --source "langcraft=$SOURCE"
+python3 -IB bin/skill-review.py --source "langcraft=$SOURCE" --preserve "$NEW_PRIVATE_DIR"
+python3 -IB bin/skill-review.py --source "langcraft=$CLEAN_SUCCESSOR" --prepare langcraft
+```
+
+The review covers LangCraft skills and shared resources, Better Skills skills,
+manifest, pattern and research resources and pattern checker, and ProdCraft
+skills. Git-ignored untracked files and unrelated paths are outside this scope.
+ProdCraft V1 gets source and controller status only. Skip retired collections.
+Exit 3 indicates incomplete coverage. Resolve errors before proceeding.
+
+Preservation requires a new private directory outside Git and the skill store.
+It compares two reviews and writes SHA-256 blobs, then a manifest. The limit
+is 512 changed source paths per checkout and 16 MiB of unique bytes in total.
+Keep this private. Verify each digest before using a blob. Reconstruct the
+index and worktree separately against the recorded HEAD in a separate worktree,
+using the saved modes and Git status for deletions. Compare installation edits
+against the recorded operation separately. Never overwrite a live installation.
+
+For LangCraft and Better Skills, reconcile with the registered base and review
+changes in the source repository first. Supply only the clean successor checkout
+to `--prepare`. It needs a local origin tracking ref containing HEAD. It prints
+a checked plan without publishing, registering or applying it. Follow the existing
+approval and transaction flow below, then repeat the review. For Better Skills,
+`review_registry` means the committed self-developed member set or entry paths
+differ from an approved packaging profile or would shrink the active set.
+New releases accept the exact 14-member registry or that same set with
+`bs-windows-health-audit` and its canonical path. Each draft, commit and
+installed generation uses its own member list. Restore a smaller generation
+through undo. Older profiles remain readable for recovery. A dirty older
+checkout can remain after a successful upgrade.
+
+Optional `--usage` requires sibling skill-debug and skills-panorama checkouts and
+all managed sources for complete coverage. Run it in the workspace to review.
+Add `--html` for a private report. The command reads local history on demand
+and retains no raw sessions. An invocation matching the time window, entry
+path and archived instructions cannot prove the rest of a package was used.
+
 ## Managing declared physical collections
 
 Use `collection` for an artifact-set upgrade when several source-owned Skills
@@ -52,6 +97,119 @@ disposition. A missing historical receipt directory is not automatically a
 failure, and a receipt is never proof that an entity still exists. An active
 directory enters the mutation set only when repository, exact source path,
 receipt evidence, filesystem path, and plan-time digest jointly qualify it.
+### Better Skills upgrade routes
+
+For an existing generation, inspect the committed candidate with
+`collection changes better-skills --source <checkout> --json`. The optional
+`route_preflight` lists new and changed packaged members and the paths blocking
+them. It compares the committed tree even for a local candidate or dirty checkout.
+Draft preservation and remote tracking remain separate decisions. A tracked
+candidate otherwise ready to plan reports `review_routes` while blocked.
+
+Preflight inspects the shared flat root, detected Agent skill directories and
+known nested projections. A separate same-name copy can shadow a later revision
+even if its bytes currently match. A link must resolve to the exact member
+directory. For a new member, an existing direct absolute or canonical relative
+link to its future location is recognized. The controller never creates such
+links or moves existing copies. Do not stage dangling links in a live setup.
+Rehearse any relocation, link changes and restoration in an isolated home first.
+
+For changed `bs-prose-master`, `bs-goal-loop` and `bs-windows-health-audit`,
+existing Claude and Gemini skill roots require direct links. OpenCode can load
+the nested collection. A conflicting OpenCode override still blocks planning.
+The controller repeats this check before apply and under lock. Initial migration,
+repair, undo and retirement retain their own checks. A clear filesystem result
+does not prove native loading, downstream use or adoption.
+
+#### Rehearse a route change
+
+Run from the controller checkout on macOS with Node 24. Use a new archive
+directory outside HOME and Git, under a trusted private parent.
+
+```bash
+bash bin/skills-refiner collection rehearse-routes better-skills \
+  --source "$CLEAN_SUCCESSOR" --output "$NEW_PRIVATE_DIR" --json
+```
+
+This opt-in rehearsal accepts a clean committed package, including a local
+candidate. It requires an existing healthy generation and independent flat
+directories for the affected skills above. Both direct roots must exist.
+Unexpected overrides, indirect roots and additional conflicting paths need
+separate review. The normal remote-tracking and apply checks remain in force.
+
+The archive contains `originals/<name>` plus a final `manifest.json`. Check the
+registered revision, candidate HEAD, package digest, original entries (including
+raw link text and missing paths), and per-file content and executable flags.
+A null side means that file is absent. Verify the archive before trusting it.
+An incomplete run has no success manifest. Never point an Agent at the archive.
+
+In a fresh temporary HOME the rehearsal mirrors the affected routes and
+collection, stages the packaged commit, and uses identity-checked exclusive
+moves. The reverse pass checks all destinations and saved identities before
+restoration. A conflict blocks the rehearsal. The temporary mirror is discarded.
+The three counts are blockers before, after switching and after rollback.
+`RESTORED` covers this private mirror only. The operation does not create a
+live plan, alter active control records, certify native loading, or provide
+process-crash recovery for a live rollout. Validate native selection separately
+before considering a deployment.
+
+#### Publish the verified routes with the collection
+
+Use a reviewed, remote-tracked successor and the archive above. Keep other
+writers and Agent reloads idle during the cutover. The collection lock
+serializes controller mutations. Independent readers can still see intermediate
+paths during a multi-file switch.
+
+```bash
+bash bin/skills-refiner collection plan better-skills \
+  --source "$CLEAN_SUCCESSOR" --revision "$REVISION" \
+  --route-manifest "$NEW_PRIVATE_DIR/manifest.json" --output "$PLAN" --json
+```
+
+Without this explicit option conflicting routes still block planning. Review
+the v6 plan hash, archive digest, exact predecessor and every route. The plan
+binds identities at planning time. Keep the original archive offline. Apply
+rechecks the live entries under the shared lock and makes fresh private
+recovery copies. No archive path supplies live replacement bytes. Unsupported
+overrides, changed inputs or unverified revisions require a new review.
+
+```bash
+bash bin/skills-refiner collection apply --plan "$PLAN" --confirm "$PLAN_HASH" --json
+bash bin/skills-refiner collection status better-skills --fresh --json
+```
+
+The private lock identifies the operation even before its directory exists.
+Before the first rename, the controller saves the ordered identities, direction,
+cursor and activation time in the checksummed `operation.json` route log.
+Original directories and replaced links move into operation quarantine.
+Existing collection exposures remain in place. The controller checkpoints
+after each exclusive move, publishes the active record and both catalogs,
+then marks the operation `COMMITTED` after checking the filesystem.
+
+After process termination use the operation ID from status. Inspect unexpected
+paths first. Do not delete the lock, move backups or run a different upgrade.
+
+```bash
+bash bin/skills-refiner collection recover "$ID" --confirm "$ID" --json
+bash bin/skills-refiner collection status better-skills --fresh --json
+```
+
+Recovery takes over only a matching abandoned lock. A live or reused PID
+blocks takeover. Recovery accepts the recorded file layout or a single
+rename ahead in the recorded direction. A changed original, occupied path,
+foreign control record or damaged journal needs manual review. Preserve
+partial staging files if artifact preparation stopped. The independent
+backup is for manual reconciliation when an original is missing or edited.
+Automatic rollback requires the original identity. Recovery reverses
+uncommitted publication, retains an active committed version and finishes
+interrupted undo. Repeat recovery with the same ID after a second interruption.
+For a deliberate rollback of a healthy active version, use
+`collection undo "$ID" --confirm "$ID" --json` and verify status again.
+Check native loading independently. Process-interruption tests do not
+establish power-loss durability or uninterrupted access for external readers.
+
+#### Preserved paths
+
 An unqualified same-name directory is preserved unless it occupies the required
 collection/exposure path. An unplanned receipt-owned name or a source-scoped
 receipt rewrite fails closed.

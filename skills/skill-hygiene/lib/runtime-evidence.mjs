@@ -9,6 +9,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { computeTreeDigest } from './collection-tree.mjs';
+import { collectionSpec } from './collection-specs.mjs';
 import {
   validateCollectionIndex, validateCollectionPlan, validateOperationRecord,
 } from './collection-contract.mjs';
@@ -30,6 +31,8 @@ const LEGACY_RUNTIME_EVIDENCE_SCHEMA = 'skills-refiner.runtime-evidence.v1';
 
 export const RUNTIME_ADAPTERS = Object.freeze(['codex', 'claude', 'cursor']);
 export const COLLECTION_IDS = Object.freeze(['prodcraft', 'better-skills', 'loopos', 'langcraft']);
+const WITHOUT_LOOPOS = Object.freeze(COLLECTION_IDS.filter((id) => id !== 'loopos'));
+const LOOPOS_NAMES = new Set(collectionSpec('loopos').members.map(({ name }) => name));
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_RUNTIME_POLICY = join(MODULE_DIR, '..', 'references', 'runtime-policy.json');
@@ -42,6 +45,10 @@ const MAX_EVIDENCE_ITEMS = 4096;
 const MAX_EVIDENCE_TEXT = 4096;
 const MAX_LIMITATION_TEXT = 1024;
 const RUNTIME_SKILL_NAME = /^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$/u;
+export const CURSOR_MENU_NAME = /^[A-Za-z0-9_.:-]+(?: [A-Za-z0-9_.:-]+)*$/u;
+export const CURSOR_MENU_LIMIT = 'Cursor /skills enumerates names only; duplicate paths, body access and authentication are unverified';
+export const CLAUDE_MENU = Object.freeze(['claude', '-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '/skills']);
+export const CURSOR_GATES = Object.freeze({ 20: 'menu_login_required', 21: 'menu_confirmation_required' });
 const NATIVE_RUNTIME_VERSION = /^[0-9]+(?:\.[0-9]+){2}(?:[-+][A-Za-z0-9.-]+)?$/u;
 const RUNTIME_ADAPTER_VERSION = Object.freeze({
   codex: /^codex-cli [0-9]+(?:\.[0-9]+){2}(?:[-+][A-Za-z0-9.-]+)?$/u,
@@ -458,23 +465,35 @@ function deployedResourceDigest(path) {
   fail('collection_resource_drift', `unsupported resource: ${path}`);
 }
 
+function retiresLoopos(value) {
+  return Array.isArray(value) && value.length === 1 && value[0] === 'loopos';
+}
+
 export function loadRuntimePolicy(policyPath = DEFAULT_RUNTIME_POLICY) {
   assertRealFile(policyPath, 'invalid_runtime_policy');
-  const policy = readJson(policyPath, 'invalid_runtime_policy');
-  const rootKeys = Object.keys(policy ?? {}).sort();
-  const expectedRootKeys = ['claims', 'collections', 'evidence_max_age_hours', 'profile_id', 'schema_version', 'unmanaged_skills'].sort();
+  // Bind the digest to the exact bytes that selected the collections.
+  let bytes;
+  let policy;
+  try {
+    bytes = readFileSync(policyPath);
+    policy = JSON.parse(bytes);
+  } catch (error) { fail('invalid_runtime_policy', `${policyPath}: ${error.message}`); }
+  const retired = retiresLoopos(policy?.retired_collections);
+  const collectionIds = retired ? WITHOUT_LOOPOS : COLLECTION_IDS;
+  const expectedRootKeys = ['claims', 'collections', 'evidence_max_age_hours', 'profile_id', 'schema_version', 'unmanaged_skills'];
+  if (retired) expectedRootKeys.push('retired_collections');
   if (policy?.schema_version !== RUNTIME_SCHEMAS.policy || policy.profile_id !== 'default'
       || policy.unmanaged_skills !== 'preserve' || !policy.collections || typeof policy.collections !== 'object'
-      || canonicalJson(rootKeys) !== canonicalJson(expectedRootKeys)
+      || !exactObjectKeys(policy, expectedRootKeys)
       || !Number.isInteger(policy.evidence_max_age_hours) || policy.evidence_max_age_hours < 1
       || policy.evidence_max_age_hours > 720
       || policy.claims?.filesystem_nesting_saves_context !== 'vetoed'
       || policy.claims?.cross_repository_same_name_default_disposition !== 'preserve'
       || canonicalJson(policy.claims?.runtime_qualified_requires) !== canonicalJson(['catalog', 'body_access', 'route_if_gateway'])
-      || canonicalJson(Object.keys(policy.collections).sort()) !== canonicalJson([...COLLECTION_IDS].sort())) {
+      || !exactObjectKeys(policy.collections, collectionIds)) {
     fail('invalid_runtime_policy', 'runtime policy header is invalid');
   }
-  for (const collectionId of COLLECTION_IDS) {
+  for (const collectionId of collectionIds) {
     const collection = policy.collections[collectionId];
     if (!collection || canonicalJson(Object.keys(collection).sort()) !== canonicalJson([...RUNTIME_ADAPTERS].sort())) {
       fail('invalid_runtime_policy', `invalid collection policy: ${collectionId}`);
@@ -498,7 +517,7 @@ export function loadRuntimePolicy(policyPath = DEFAULT_RUNTIME_POLICY) {
       }
     }
   }
-  return { policy, path: resolve(policyPath), digest: sha256(readFileSync(policyPath)) };
+  return { policy, path: resolve(policyPath), digest: sha256(bytes) };
 }
 
 function readCollectionBinding(home, collectionId, loadedCatalog) {
@@ -636,22 +655,51 @@ function rootEntries(root) {
 function adapterRoots(home, adapter) {
   if (adapter === 'codex') return [join(home, '.agents', 'skills'), join(home, '.codex', 'skills')];
   if (adapter === 'claude') return [join(home, '.claude', 'skills')];
-  return [join(home, '.cursor', 'skills'), join(home, '.cursor', 'skills-cursor')];
+  return [join(home, '.cursor', 'skills'), join(home, '.cursor', 'skills-cursor'),
+    join(home, '.agents', 'skills'), join(home, '.claude', 'skills'), join(home, '.codex', 'skills')];
+}
+
+export function assertLooposRetired(home, discoveryRoots) {
+  const roots = new Set([join(home, '.agents', 'skills'), ...discoveryRoots]);
+  for (const root of roots) {
+    // Do not rely on existsSync: a dangling projection still owns its name.
+    const stat = lstatSync(root, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isDirectory() || realpathSync(root) !== root) {
+      fail('collection_root_drift', `cannot verify retired collection in unsafe discovery root: ${root}`);
+    }
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      const target = entry.isSymbolicLink() ? resolve(root, readlinkSync(path)) : null;
+      if (LOOPOS_NAMES.has(entry.name.toLowerCase())
+          || (target && [...roots].some((base) => {
+            const retired = join(base, 'loopos');
+            return target === retired || target.startsWith(`${retired}/`);
+          }))) {
+        fail('collection_root_drift', `retired loopos projection still present: ${path}`);
+      }
+    }
+  }
 }
 
 export function collectRuntimeBinding({ home, adapter, policyPath = DEFAULT_RUNTIME_POLICY }) {
   if (!RUNTIME_ADAPTERS.includes(adapter)) fail('invalid_adapter', `unsupported adapter: ${adapter}`, 'invalid');
   const normalizedHome = realpathSync(resolve(home));
   const loaded = loadRuntimePolicy(policyPath);
+  const discoveryRoots = adapterRoots(normalizedHome, adapter);
+  const retired = loaded.policy.retired_collections;
+  if (retired) assertLooposRetired(normalizedHome, discoveryRoots);
   const prodcraft = readCollectionBinding(normalizedHome, 'prodcraft', null);
   const loadedCatalog = readManagedCatalogs(normalizedHome);
-  const collections = [prodcraft, ...COLLECTION_IDS.filter((collectionId) => collectionId !== 'prodcraft').map((collectionId) => (
+  const collectionIds = retired ? WITHOUT_LOOPOS : COLLECTION_IDS;
+  const collections = [prodcraft, ...collectionIds.filter((collectionId) => collectionId !== 'prodcraft').map((collectionId) => (
     readCollectionBinding(normalizedHome, collectionId, loadedCatalog)
   ))];
-  const roots = adapterRoots(normalizedHome, adapter).map((root) => ({ root, entries: rootEntries(root) }));
+  const roots = discoveryRoots.map((root) => ({ root, entries: rootEntries(root) }));
   const expectedNames = [];
   const expectedEntities = [];
-  const managedUniverse = new Set();
+  // A retired member reported by a live adapter is unexpected, never unmanaged.
+  const managedUniverse = new Set(retired ? LOOPOS_NAMES : []);
   const managedEntities = [];
   for (const collection of collections) {
     const rule = loaded.policy.collections[collection.collection_id][adapter];
@@ -688,6 +736,7 @@ export function collectRuntimeBinding({ home, adapter, policyPath = DEFAULT_RUNT
     profile_id: loaded.policy.profile_id,
     policy_path: loaded.path,
     policy_digest: loaded.digest,
+    ...(retired ? { retired_collections: retired } : {}),
     discovery_roots: roots.map(({ root }) => root),
     root_inventory_digest: sha256(canonicalJson({ collections: inventoryCollections, roots })),
     collection_control_digest: collectionControlDigest,
@@ -786,9 +835,9 @@ function validObservedManagedEntity(value) {
     && ['matched', 'unmatched', 'name_only'].includes(value.match_status);
 }
 
-function validArtifactBinding(value) {
+function validArtifactBinding(value, collectionIds) {
   if (!exactObjectKeys(value, ['collections']) || !Array.isArray(value.collections)
-      || canonicalJson(value.collections.map(({ collection_id: id }) => id)) !== canonicalJson(COLLECTION_IDS)) {
+      || canonicalJson(value.collections.map((item) => item?.collection_id)) !== canonicalJson(collectionIds)) {
     return false;
   }
   return value.collections.every((collection) => exactObjectKeys(collection, [
@@ -801,8 +850,9 @@ function validArtifactBinding(value) {
       .every((key) => DIGEST.test(collection[key] ?? '')));
 }
 
-function validDeploymentBinding(value, adapter) {
+function validDeploymentBinding(value, adapter, retired) {
   return exactObjectKeys(value, [
+    ...(retired ? ['retired_collections'] : []),
     'profile_id', 'policy_path', 'policy_digest', 'discovery_roots', 'root_inventory_digest',
     'collection_control_digest', 'runtime_config_digest',
   ])
@@ -810,7 +860,7 @@ function validDeploymentBinding(value, adapter) {
     && boundedAbsolutePath(value.policy_path)
     && DIGEST.test(value.policy_digest ?? '')
     && Array.isArray(value.discovery_roots) && value.discovery_roots.length >= 1
-    && value.discovery_roots.length <= 4
+    && value.discovery_roots.length <= (adapter === 'cursor' ? 5 : 4)
     && value.discovery_roots.every(boundedAbsolutePath)
     && new Set(value.discovery_roots).size === value.discovery_roots.length
     && DIGEST.test(value.root_inventory_digest ?? '')
@@ -820,7 +870,17 @@ function validDeploymentBinding(value, adapter) {
       : value.runtime_config_digest === null);
 }
 
-function expectedCommandContract(adapter) {
+function isCursorMenu(probe) {
+  return probe?.adapter_id === 'cursor' && probe.session_kind === 'native_skills_menu';
+}
+
+function isClaudeMenu(probe) {
+  return probe?.adapter_id === 'claude' && probe.session_kind === 'native_skills_command';
+}
+
+function expectedCommandContract(adapter, menu, claudeMenu) {
+  if (claudeMenu) return CLAUDE_MENU;
+  if (menu) return ['cursor-agent', '--mode', 'ask'];
   if (adapter === 'codex') return ['codex', 'debug', 'prompt-input', 'Runtime catalog probe. Do not execute tools.'];
   if (adapter === 'claude') return ['claude', '-p', '--output-format', 'stream-json', '--no-session-persistence', '<probe>'];
   return ['cursor-agent', 'status'];
@@ -844,10 +904,13 @@ function validProbe(value, evidenceSchema) {
       || !validRuntimeExecutableIdentity(value.executable_identity)
       || value.executable_identity.command !== runtimeExecutableName(value.adapter_id)
       || !validHostEnvironment(value.host_environment)
-      || canonicalJson(value.command_contract) !== canonicalJson(expectedCommandContract(value.adapter_id))
+      || canonicalJson(value.command_contract) !== canonicalJson(expectedCommandContract(value.adapter_id, isCursorMenu(value), isClaudeMenu(value)))
       || !boundedAbsolutePath(value.cwd) || value.sandbox_mode !== 'read_only_probe') {
     return false;
   }
+  if (isClaudeMenu(value)) return evidenceSchema === RUNTIME_SCHEMAS.evidence
+    && ['unverified', 'blocked'].includes(value.auth_state);
+  if (isCursorMenu(value)) return evidenceSchema !== LEGACY_RUNTIME_EVIDENCE_SCHEMA && value.auth_state === 'unverified';
   const expectedSession = value.adapter_id === 'codex' ? 'native_prompt_render'
     : value.adapter_id === 'claude' ? 'fresh_no_persistence' : 'native_status_only';
   const authStates = value.adapter_id === 'codex' ? ['not_required_for_prompt_render']
@@ -859,7 +922,8 @@ function validProbe(value, evidenceSchema) {
   return value.session_kind === expectedSession && authStates.includes(value.auth_state);
 }
 
-function validLimitations(adapter, value, evidenceSchema) {
+function validLimitations(adapter, value, evidenceSchema, menu) {
+  if (menu) return Array.isArray(value) && value.length === 1 && value[0] === CURSOR_MENU_LIMIT;
   if (!Array.isArray(value) || value.length < 1 || value.length > 3
       || value.some((item) => !boundedString(item, MAX_LIMITATION_TEXT))) return false;
   if (adapter === 'cursor') {
@@ -882,7 +946,7 @@ function validLimitations(adapter, value, evidenceSchema) {
     : parseError === 'parse_error:Claude system.init.skills was not found';
 }
 
-function validProbeResult(adapter, value) {
+function validProbeResult(adapter, value, menu, claudeMenu) {
   if (!exactObjectKeys(value, ['execution', 'decoding'])
       || !exactObjectKeys(value.execution, ['outcome', 'exit_code', 'signal', 'failure_class'])
       || !exactObjectKeys(value.decoding, ['outcome', 'error_code'])) return false;
@@ -904,10 +968,16 @@ function validProbeResult(adapter, value) {
   } else return false;
 
   const decoding = value.decoding;
+  if (menu && execution.outcome === 'exit_nonzero' && Object.hasOwn(CURSOR_GATES, execution.exit_code)) {
+    return decoding.outcome === 'invalid' && decoding.error_code === CURSOR_GATES[execution.exit_code];
+  }
+  if (menu) return (decoding.outcome === 'parsed' && decoding.error_code === null)
+    || (decoding.outcome === 'invalid' && decoding.error_code === 'menu_incomplete');
   if (adapter === 'cursor') {
     return decoding.outcome === 'not_applicable' && decoding.error_code === null;
   }
   if (decoding.outcome === 'parsed') return decoding.error_code === null;
+  if (claudeMenu && decoding.error_code === 'local_result_invalid') return decoding.outcome === 'invalid';
   const allowed = adapter === 'codex'
     ? ['not_json', 'wrong_shape', 'catalog_count_mismatch', 'catalog_missing', 'unknown']
     : ['init_missing', 'init_count_mismatch', 'init_invalid', 'unknown'];
@@ -935,7 +1005,7 @@ function validV2ProbeSemantics(evidence) {
         )) {
       return false;
     }
-  } else if (adapter === 'claude') {
+  } else if (adapter === 'claude' || isCursorMenu(evidence.probe)) {
     const expectedCapability = catalog.probe_outcome === 'pass' ? 'name_only' : 'none';
     if (catalog.identity_capability !== expectedCapability
         || catalog.identity_conformance !== 'unverified'
@@ -961,18 +1031,23 @@ function validV2ProbeSemantics(evidence) {
       if (!NATIVE_RUNTIME_VERSION.test(evidence.probe.runtime_build)) return false;
     } else if (evidence.probe.runtime_build !== 'unobserved') return false;
     const expectedAuth = decoding.outcome === 'parsed' && execution.outcome === 'exit_zero'
-      ? 'available'
+      ? (isClaudeMenu(evidence.probe) ? 'unverified' : 'available')
+      : isClaudeMenu(evidence.probe) ? 'blocked'
       : decoding.outcome === 'parsed' && execution.outcome === 'exit_nonzero'
         ? 'post_init_nonzero' : 'blocked';
     if (evidence.probe.auth_state !== expectedAuth) return false;
   }
   let expected;
-  if (execution.failure_class === 'not_found') expected = 'unsupported';
+  if (execution.failure_class === 'not_found' && !isCursorMenu(evidence.probe)) expected = 'unsupported';
   else if (adapter === 'codex') {
     expected = execution.outcome === 'exit_zero' && decoding.outcome === 'parsed' ? 'pass' : 'blocked';
   } else if (adapter === 'claude') {
-    expected = ['exit_zero', 'exit_nonzero'].includes(execution.outcome)
+    expected = (execution.outcome === 'exit_zero'
+      || (!isClaudeMenu(evidence.probe) && execution.outcome === 'exit_nonzero'))
       && decoding.outcome === 'parsed' ? 'pass' : 'blocked';
+  } else if (isCursorMenu(evidence.probe)) {
+    if (decoding.outcome === 'parsed' && execution.outcome !== 'exit_zero') return false;
+    expected = decoding.outcome === 'parsed' ? 'pass' : 'blocked';
   } else expected = 'blocked';
   return evidence.observations.catalog.probe_outcome === expected;
 }
@@ -993,11 +1068,21 @@ function validObservationEnvelope(value) {
     && value.route.routed_member === null;
 }
 
-function validEvidenceMetadata(value, adapter, commandContract) {
-  const expectedSource = adapter === 'codex' ? 'native_prompt'
+function validEvidenceMetadata(value, adapter, commandContract, menu, catalog) {
+  if (menu) {
+    const summary = value?.menu;
+    if (!exactObjectKeys(summary, ['rows', 'rejected'])
+        || !Number.isSafeInteger(summary.rows) || summary.rows < 0 || summary.rows > 4096
+        || !Array.isArray(summary.rejected) || !summary.rejected.every((name) => (
+          boundedString(name, 256) && CURSOR_MENU_NAME.test(name)
+        )) || summary.rows < catalog.observed_count + summary.rejected.length
+        || (summary.rows === 0) !== (catalog.probe_outcome !== 'pass')
+        || (catalog.observed_count === 0 && summary.rows !== summary.rejected.length)) return false;
+  }
+  const expectedSource = menu ? 'native_skills_menu' : adapter === 'codex' ? 'native_prompt'
     : adapter === 'claude' ? 'native_init' : 'native_status';
   return exactObjectKeys(value, [
-    'source_kind', 'command_argv_redacted', 'stdout_sha256', 'stderr_sha256',
+    'source_kind', 'command_argv_redacted', 'stdout_sha256', 'stderr_sha256', ...(menu ? ['menu'] : []),
   ])
     && value.source_kind === expectedSource
     && canonicalJson(value.command_argv_redacted) === canonicalJson(commandContract)
@@ -1030,7 +1115,7 @@ function expectedEntityIds(binding) {
   }).sort();
 }
 
-function validateCatalogSelfConsistency(catalog) {
+function validateCatalogSelfConsistency(catalog, menu) {
   const states = new Set(['pass', 'fail', 'blocked', 'unsupported']);
   if (!exactObjectKeys(catalog, [
     'probe_outcome', 'result', 'policy_conformance', 'identity_conformance', 'identity_capability',
@@ -1045,7 +1130,7 @@ function validateCatalogSelfConsistency(catalog) {
       || !states.has(catalog?.policy_conformance)
       || !['pass', 'fail', 'unverified'].includes(catalog?.identity_conformance)
       || !['canonical_path', 'name_only', 'none'].includes(catalog?.identity_capability)
-      || !sortedUniqueStrings(catalog.observed_names, { pattern: RUNTIME_SKILL_NAME })
+      || !sortedUniqueStrings(catalog.observed_names, { pattern: menu ? CURSOR_MENU_NAME : RUNTIME_SKILL_NAME })
       || !sortedUniqueStrings(catalog.expected_names, { pattern: RUNTIME_SKILL_NAME })
       || !sortedUniqueStrings(catalog.managed_universe, { pattern: RUNTIME_SKILL_NAME })
       || !sortedUniqueStrings(catalog.expected_entity_ids, { pattern: DIGEST })
@@ -1115,7 +1200,7 @@ function validateCatalogSelfConsistency(catalog) {
 
 function validateCatalogAgainstBinding(evidence, binding) {
   const catalog = evidence.observations.catalog;
-  validateCatalogSelfConsistency(catalog);
+  validateCatalogSelfConsistency(catalog, isCursorMenu(evidence.probe));
   if (canonicalJson(catalog.expected_names) !== canonicalJson(binding.expected_names)
       || canonicalJson(catalog.managed_universe) !== canonicalJson(binding.managed_universe)
       || canonicalJson(catalog.expected_entity_ids) !== canonicalJson(expectedEntityIds(binding))) {
@@ -1195,6 +1280,7 @@ export function validateRuntimeEvidence(evidence) {
   const schema = evidence?.schema_version;
   const legacy = schema === LEGACY_RUNTIME_EVIDENCE_SCHEMA;
   const current = schema === RUNTIME_SCHEMAS.evidence;
+  const retired = current && retiresLoopos(evidence?.deployment_binding?.retired_collections);
   const rootKeys = [
     'schema_version', 'evidence_id', 'observed_at', 'probe', 'artifact_binding', 'deployment_binding',
     'observations', 'evidence', 'limitations', 'effective_predicates',
@@ -1205,19 +1291,24 @@ export function validateRuntimeEvidence(evidence) {
       || Buffer.byteLength(canonicalJson(evidence)) > MAX_EVIDENCE_BYTES
       || !validTimestamp(evidence.observed_at)
       || !validProbe(evidence.probe, schema)
-      || !validArtifactBinding(evidence.artifact_binding)
-      || !validDeploymentBinding(evidence.deployment_binding, adapter)
+      || !validArtifactBinding(evidence.artifact_binding, retired ? WITHOUT_LOOPOS : COLLECTION_IDS)
+      || !validDeploymentBinding(evidence.deployment_binding, adapter, retired)
       || !validObservationEnvelope(evidence.observations)
-      || !validEvidenceMetadata(evidence.evidence, adapter, evidence.probe.command_contract)
-      || !validLimitations(adapter, evidence.limitations, schema)
-      || (current && (!validProbeResult(adapter, evidence.probe_result)
+      || !validEvidenceMetadata(evidence.evidence, adapter, evidence.probe.command_contract, isCursorMenu(evidence.probe), catalog)
+      || !validLimitations(adapter, evidence.limitations, schema, isCursorMenu(evidence.probe))
+      || (current && (!validProbeResult(adapter, evidence.probe_result, isCursorMenu(evidence.probe), isClaudeMenu(evidence.probe))
         || !validV2ProbeSemantics(evidence)))
       || !validEffectivePredicates(evidence.effective_predicates, catalog)
       || !DIGEST.test(evidence.evidence_id ?? '')
       || computeEvidenceId(evidence) !== evidence.evidence_id) {
     fail('invalid_runtime_evidence', 'runtime evidence schema or digest is invalid', 'invalid');
   }
-  validateCatalogSelfConsistency(catalog);
+  validateCatalogSelfConsistency(catalog, isCursorMenu(evidence.probe));
+  if (retired && (catalog.expected_names.some((name) => LOOPOS_NAMES.has(name))
+      || [...LOOPOS_NAMES].some((name) => !catalog.managed_universe.includes(name))
+      || catalog.observed_managed_entities.some((entity) => entity.collection_id === 'loopos'))) {
+    fail('invalid_runtime_evidence', 'catalog contradicts LoopOS retirement', 'invalid');
+  }
   return evidence;
 }
 
@@ -1332,6 +1423,9 @@ function runtimeProbeReason(evidence) {
       output_limit: 'probe_output_limit',
     };
     if (failureReasons[execution.failure_class]) return failureReasons[execution.failure_class];
+    if (isCursorMenu(evidence.probe) && Object.hasOwn(CURSOR_GATES, execution.exit_code)) {
+      return decoding.error_code;
+    }
     if (execution.outcome === 'exit_nonzero') return 'probe_exit_nonzero';
     if (execution.outcome === 'signaled') return 'probe_signaled';
     if (execution.outcome === 'spawn_error') return 'probe_spawn_error';
@@ -1361,7 +1455,8 @@ export function recordRuntimeEvidence({
   const current = collectRuntimeBinding({ home, adapter: evidence.probe.adapter_id, policyPath });
   const currentExecutable = executableResolver(evidence.probe.adapter_id);
   validateCatalogAgainstBinding(evidence, current);
-  if (canonicalJson(evidence.deployment_binding) !== canonicalJson(current.deployment)
+  if (evidence.probe.cwd !== process.cwd()
+      || canonicalJson(evidence.deployment_binding) !== canonicalJson(current.deployment)
       || canonicalJson(evidence.artifact_binding.collections) !== canonicalJson(collectionEvidenceBinding(current.collections))
       || !sameRuntimeExecutable(evidence.probe.executable_identity, currentExecutable)
       || evidence.probe.adapter_version !== currentRuntimeAdapterVersion(evidence.probe.adapter_id, currentExecutable)
@@ -1491,6 +1586,7 @@ export function runtimeStatus({
         fail('invalid_runtime_record', 'current evidence does not match its immutable object', 'invalid');
       }
       const staleReasons = [];
+      if (evidence.probe.cwd !== process.cwd()) staleReasons.push('workspace_changed');
       if (evidence.deployment_binding.policy_digest !== current.deployment.policy_digest) staleReasons.push('policy_changed');
       if (evidence.deployment_binding.root_inventory_digest !== current.deployment.root_inventory_digest) staleReasons.push('root_inventory_changed');
       if (evidence.deployment_binding.collection_control_digest !== current.deployment.collection_control_digest) staleReasons.push('collection_control_changed');
@@ -1520,6 +1616,7 @@ export function runtimeStatus({
         evidence_id: evidence.evidence_id,
         observed_at: evidence.observed_at,
         catalog: evidence.observations.catalog,
+        ...(isCursorMenu(evidence.probe) ? { menu: evidence.evidence.menu } : {}),
         body_access: evidence.observations.body_access,
         route: evidence.observations.route,
         context: {

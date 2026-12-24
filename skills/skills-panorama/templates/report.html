@@ -145,30 +145,25 @@
       <div class="snapshot-label">{{SNAPSHOT_LABEL}}</div>
     </header>
     <section class="hero">
-      <div><h1>技能概览</h1><p class="muted">查看技能来源、安装状态和检查结果。</p></div>
+      <div><h1>{{HEADING}}</h1><p class="muted">{{SUBTITLE}}</p></div>
       <div class="stamp">{{STAMP}}</div>
     </section>
     <section class="stats" aria-label="报告总览">{{STATS}}</section>
     {{NOTICE}}
-    <details class="evidence"><summary>按目录和链接状态统计</summary>{{GAP_COUNTS}}</details>
-    <section class="steps" aria-label="问题定位、修复与结果验证">
-      <div class="step"><strong>01 · 问题定位</strong><p>确认技能路径和检查范围，核实扫描结果中需要处理的问题。</p></div>
-      <div class="step"><strong>02 · 修复与优化</strong><p>确定修改内容和预期结果，使用对应工具执行。</p></div>
-      <div class="step"><strong>03 · 结果验证</strong><p>按原范围重新检查，确认问题已解决，并检查相关功能是否正常。</p></div>
-    </section>
-    <noscript><p class="notice">JavaScript 未启用，搜索和筛选不可用。完整技能列表和检查结果仍可按名称展开查看。</p></noscript>
+    <details class="evidence"><summary>{{SCOPE_LABEL}}</summary>{{GAP_COUNTS}}</details>
+{{STEPS}}    <noscript><p class="notice">JavaScript 未启用，搜索和筛选不可用。完整技能列表和检查结果仍可按名称展开查看。</p></noscript>
     <section class="workspace">
       <section class="panel inventory-panel" id="inventory">
         <div class="panel-head">
-          <h2>技能列表</h2><p class="muted small">选择技能查看来源、路径和检查详情。</p>
+          <h2>{{LIST_TITLE}}</h2><p class="muted small">{{LIST_HINT}}</p>
           <div class="interactive-controls" hidden>
             <label class="sr-only" for="search">搜索 Skill 名称、路径或 Agent</label>
             <input class="search" id="search" type="search" placeholder="搜索名称、路径或 Agent" autocomplete="off">
             <div class="filters">
-              <button type="button" id="all" aria-pressed="true">全部技能</button>
+              <button type="button" id="all" aria-pressed="true">{{ALL_LABEL}}</button>
               <button type="button" id="review" aria-pressed="false">需要检查</button>
               <label class="sr-only" for="gap">按目录和链接状态筛选</label>
-              <select id="gap"><option value="">全部目录和链接状态</option>{{GAP_OPTIONS}}</select>
+              <select id="gap"><option value="">{{GAP_LABEL}}</option>{{GAP_OPTIONS}}</select>{{EXTRA_FILTER}}
               <button type="button" id="reset">清除筛选</button>
             </div>
           </div>
@@ -185,7 +180,7 @@
     {{COLLECTOR_DETAILS}}
     {{COLLECTION_DETAILS}}
     <section class="panel runtime">
-      <div class="panel-head"><h2>加载与运行检查结果</h2><p class="muted small">分别检查文件、部署配置、技能发现、内容读取、技能选择和上下文占用。</p></div>
+      <div class="panel-head"><h2>加载与运行检查结果</h2><p class="muted small">{{RUNTIME_HINT}}</p></div>
       <div class="runtime-grid">{{RUNTIME}}</div>
     </section>
     <footer class="footer">{{FOOTER}}</footer>
@@ -199,6 +194,7 @@
       const details = Array.from(document.querySelectorAll('[data-entry-detail]'));
       const search = byId('search');
       const gap = byId('gap');
+      const host = byId('host');
       let mode = 'all';
       let selected = rows[0]?.getAttribute('href')?.slice(1) ?? null;
 
@@ -223,12 +219,13 @@
         const matches = [];
         for (const row of rows) {
           const visible = (mode === 'all' || row.dataset.review === 'true')
-            && (!gap.value || row.dataset.gap === gap.value)
+            && (!gap.value || (host ? row.dataset.gap.split(' ').includes(gap.value) : row.dataset.gap === gap.value))
+            && (!host?.value || JSON.parse(row.dataset.agents).includes(host.value))
             && (!term || row.dataset.search.toLocaleLowerCase().includes(term));
           row.parentElement.hidden = !visible;
           if (visible) matches.push(row.getAttribute('href').slice(1));
         }
-        byId('result').textContent = `显示 ${matches.length} / ${rows.length} 条 · ${mode === 'all' ? '全部技能' : '需要检查（扫描结果待核实）'}`;
+        byId('result').textContent = `显示 ${matches.length} / ${rows.length} 条 · ${mode === 'all' ? byId('all').textContent : (host ? '需要检查' : '需要检查（扫描结果待核实）')}`;
         byId('empty').hidden = matches.length > 0;
         select(matches.includes(selected) ? selected : matches[0] ?? null);
       }
@@ -241,12 +238,14 @@
       });
       byId('reset').addEventListener('click', () => {
         mode = 'all'; search.value = ''; gap.value = '';
+        if (host) host.value = '';
         byId('all').setAttribute('aria-pressed', 'true');
         byId('review').setAttribute('aria-pressed', 'false');
         filter();
       });
       search.addEventListener('input', filter);
       gap.addEventListener('change', filter);
+      host?.addEventListener('change', filter);
       byId('entry-list').addEventListener('click', event => {
         const row = event.target.closest('[data-entry-link]');
         if (!row) return;

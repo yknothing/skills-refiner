@@ -18,6 +18,10 @@ function evidence(probeOutcome, policyConformance, schemaVersion = 'skills-refin
 }
 
 test('runtime CLI exit codes never treat catalog-only observation as runtime qualification', () => {
+  for (const outcome of ['pass', 'blocked']) {
+    assert.equal(exitCodeForRuntimeResult({ schema_version: 'skills-refiner.native-catalog.v1', outcome }), 10);
+  }
+  assert.equal(runRuntimeCli(['runtime', 'discover', '--adapter', 'codex', '--policy', 'x']).exit_code, 2);
   assert.equal(exitCodeForRuntimeResult(evidence('pass', 'pass')), 10);
   assert.equal(exitCodeForRuntimeResult(evidence('pass', 'fail')), 10);
   assert.equal(exitCodeForRuntimeResult(evidence('blocked', 'blocked')), 10);

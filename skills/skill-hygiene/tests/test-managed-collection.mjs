@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -8,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   applyManagedPlan, compileManagedPlan, inspectManagedSource, MANAGED_APPLY_FAULT_PHASES,
   MANAGED_REPAIR_FAULT_PHASES,
-  recoverManagedOperation, repairManagedCollection, statusManagedCollection, undoManagedOperation,
+  recoverManagedOperation, repairManagedCollection, reviewManagedChanges, statusManagedCollection, undoManagedOperation,
 } from '../lib/managed-collection.mjs';
 import {
   computeManagedPlanHash, MANAGED_COLLECTION_SCHEMAS, validateManagedPlan,
@@ -51,14 +52,138 @@ function applyProjectionFreeSuccessor(fixture, source) {
   return plan;
 }
 
+test('review covers local-only drift, conflicting drafts, capture, publication and rollback', (t) => {
+  const { source, plan, fixture: { home } } = planned(t, 'langcraft');
+  const collectionId = 'langcraft';
+  const active = applyManagedPlan(plan, plan.plan_hash);
+  const args = { home, collectionId, sourceRoot: source };
+  const review = () => reviewManagedChanges(args);
+  assert.equal(review().next, 'aligned');
+  const installed = join(plan.target.collection_root, 'langcraft', 'SKILL.md');
+  const file = join(source, 'skills', 'langcraft-router', 'SKILL.md');
+  const old = readFileSync(file, 'utf8');
+  const change = old + '\nAn edit worth preserving.\n';
+  writeFileSync(installed, change);
+  assert.equal(review().next, 'preserve_installed');
+  writeFileSync(file, old + '\nAnother edit.\n');
+  assert.equal(review().rows[0].kind, 'conflict');
+  writeFileSync(file, change);
+  const draft = review();
+  assert.equal(draft.next, 'review_draft');
+  assert.equal(draft.rows[0].kind, 'captured');
+  assert.equal(draft.rows[0].path, 'langcraft/SKILL.md');
+  assert.doesNotMatch(JSON.stringify(draft), /worth preserving/u);
+  assert.equal(readFileSync(installed, 'utf8'), change);
+  const commit = spawnSync('/usr/bin/git', ['-C', source, '-c', 'user.name=Fixture',
+    '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Capture draft'], { encoding: 'utf8' });
+  assert.equal(commit.status, 0, commit.stderr);
+  assert.equal(review().next, 'local_candidate');
+  const revision = managedRevision(source);
+  assert.throws(() => compileManagedPlan({ ...args, revision }), { code: 'source_revision_not_remote_tracked' });
+  attestManagedRevision(source);
+  assert.equal(review().next, 'review_drift');
+  assert.throws(() => compileManagedPlan({ ...args, revision }), { code: 'predecessor_drift' });
+  const repair = repairManagedCollection({ home, collectionId, confirmation: active.operation_id });
+  assert.equal(readFileSync(join(repair.quarantined_pre_state, 'langcraft/SKILL.md'), 'utf8'), change);
+  assert.equal(review().next, 'review_upgrade');
+  const successor = compileManagedPlan({ ...args, revision });
+  const done = applyManagedPlan(successor, successor.plan_hash);
+  assert.equal(review().next, 'aligned');
+  assert.equal(readFileSync(installed, 'utf8'), change);
+  undoManagedOperation({ home, operationId: done.operation_id, confirmation: done.operation_id });
+  assert.equal(readFileSync(installed, 'utf8'), old);
+  assert.equal(readFileSync(file, 'utf8'), change);
+});
+
+test('local review preserves both Git layers, untracked and installed edits, then prepares only a tracked successor', (t) => {
+  const { root, source, fixture: { home }, plan } = planned(t, 'langcraft');
+  const active = applyManagedPlan(plan, plan.plan_hash);
+  const review = (...opts) => spawnSync('python3', ['-IB', fileURLToPath(new URL('../bin/skill-review.py', import.meta.url)),
+    '--source', 'langcraft=' + source, ...opts], { encoding: 'utf8', env: { ...process.env, HOME: home, SKILLS_REFINER_NODE_BIN: process.execPath } });
+  const skill = join(source, 'skills/langcraft-router/SKILL.md');
+  const extra = join(source, 'skills/langcraft-router/notes.md');
+  const live = join(plan.target.collection_root, 'langcraft/SKILL.md');
+  const original = readFileSync(skill, 'utf8');
+  writeFileSync(skill, original + 'staged');
+  assert.equal(spawnSync('/usr/bin/git', ['-C', source, 'add', '--', skill]).status, 0);
+  writeFileSync(skill, original + 'draft');
+  writeFileSync(live, original + 'installed');
+  writeFileSync(extra, 'untracked');
+  const dir = join(root, 'private');
+  const result = review('--preserve', dir);
+  assert.equal(result.status, 0, result.stderr);
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json')));
+  const row = manifest.collections.find((r) => r.collection === 'langcraft');
+  const file = (entry) => readFileSync(join(dir, entry.sha256), 'utf8');
+  assert.equal(row.next, 'preserve_installed');
+  assert.equal(file(row.source_edits.find((e) => e.status === 'MM').index), original + 'staged');
+  assert.equal(file(row.source_edits.find((e) => e.status === 'MM').worktree), original + 'draft');
+  assert.equal(file(row.source_edits.find((e) => e.status === '??').worktree), 'untracked');
+  assert.equal(file(row.installation_edits[0].version), original + 'installed');
+  assert.equal(readFileSync(live, 'utf8'), original + 'installed');
+  assert.notEqual(review('--preserve', dir).status, 0);
+  assert.notEqual(review('--prepare', 'langcraft').status, 0);
+  writeFileSync(live, original);
+  commitManagedSource(source, 'reviewed successor');
+  attestManagedRevision(source);
+  const successor = review('--prepare', 'langcraft');
+  assert.equal(successor.status, 0, successor.stderr);
+  const candidate = JSON.parse(successor.stdout);
+  validateManagedPlan(candidate);
+  assert.equal(candidate.predecessor.operation_id, active.operation_id);
+  assert.equal(candidate.source.revision, managedRevision(source));
+  assert.equal(statusManagedCollection({ home, collectionId: 'langcraft' }).operation_id, active.operation_id);
+});
+
+test('review uses deployed paths and rejects unsafe inputs and different repositories', (t) => {
+  const { source, plan, fixture: { home } } = planned(t, 'better-skills');
+  applyManagedPlan(plan, plan.plan_hash);
+  const review = () => reviewManagedChanges({ home, sourceRoot: source, collectionId: 'better-skills' });
+  assert.deepEqual(review().rows, []);
+  const extra = join(source, 'skills', 'bs-prdefine', 'new.md');
+  writeFileSync(extra, 'draft');
+  assert.equal(review().rows[0].kind, 'source_only');
+  unlinkSync(extra);
+  symlinkSync('/dev/null', extra);
+  assert.throws(review, /cannot compare links/u);
+  unlinkSync(extra);
+  assert.equal(spawnSync('/usr/bin/git', ['-C', source, 'remote', 'set-url', 'origin', 'unrelated']).status, 0);
+  assert.throws(review, { code: 'source_origin_mismatch' });
+});
+
 test('declarative source inspection supports folded YAML and pinned member sets', (t) => {
   const root = makeManagedRoot();
   t.after(() => removeManagedRoot(root));
-  for (const [collectionId, count] of [['loopos', 10], ['langcraft', 6], ['better-skills', 13]]) {
+  for (const [collectionId, count] of [['loopos', 10], ['langcraft', 6], ['better-skills', 14]]) {
     const source = makeManagedSource(join(root, collectionId), collectionId);
     const observed = inspectManagedSource({ collectionId, sourceRoot: source, revision: managedRevision(source) });
     assert.equal(observed.members.length, count);
     assert.match(observed.reference_graph_digest, /^sha256:[0-9a-f]{64}$/u);
+  }
+});
+
+test('new Better releases reject registry omissions, extra names and redirected paths without disturbing active receipts', (t) => {
+  const { source, plan, fixture: { home } } = planned(t);
+  const args = { collectionId: 'better-skills', sourceRoot: source };
+  applyManagedPlan(plan, plan.plan_hash);
+  const file = join(source, 'skills.json');
+  const baseline = readFileSync(file, 'utf8');
+  assert.equal(reviewManagedChanges({ ...args, home }).head_registry_matches_profile, true);
+  for (const change of [
+    (entries) => { delete entries['bs-goal-loop']; },
+    (entries) => { entries.extra = { path: 'skills/extra/SKILL.md' }; },
+    (entries) => { entries['bs-goal-loop'].path = 'skills/other/SKILL.md'; },
+  ]) {
+    const doc = JSON.parse(baseline);
+    change(doc.skills['self-developed']);
+    writeFileSync(file, JSON.stringify(doc));
+    commitManagedSource(source, 'change source registry');
+    const review = reviewManagedChanges({ ...args, home });
+    assert.equal(review.head_registry_matches_profile, false);
+    assert.equal(review.next, 'review_registry');
+    assert.throws(() => inspectManagedSource({ ...args, revision: managedRevision(source) }),
+      { code: 'registry_profile_mismatch' });
+    assert.equal(statusManagedCollection({ home, collectionId: args.collectionId }).status, 'FILESYSTEM_READY');
   }
 });
 
@@ -383,13 +508,13 @@ test('source and deployed identity apply the same bounded Finder metadata policy
 
 test('plan moves only qualified active members and preserves ambiguous historical names', (t) => {
   const { plan } = planned(t);
-  assert.equal(plan.source.members.length, 13);
-  assert.equal(plan.legacy.length, 12);
-  assert.equal(plan.projections.length, 24);
+  assert.equal(plan.source.members.length, 14);
+  assert.equal(plan.legacy.length, 13);
+  assert.equal(plan.projections.length, 26);
   assert.equal(plan.preserved_collisions.length, 14);
   assert.equal(plan.agent_roots.length, 2);
   assert.deepEqual(plan.receipt.history, {
-    entry_count: 19,
+    entry_count: 20,
     first_installed_at: '2026-03-01T00:00:00.000Z',
     last_updated_at: '2026-07-13T00:00:00.000Z',
   });
@@ -422,11 +547,11 @@ test('apply publishes a real collection, shared resources, catalog anchor, and b
   }
   const status = statusManagedCollection({ collectionId: 'better-skills', home: fixture.home });
   assert.equal(status.status, 'FILESYSTEM_READY', status.issues.join(', '));
-  assert.equal(status.member_count, 13);
+  assert.equal(status.member_count, 14);
   const catalog = JSON.parse(readFileSync(join(fixture.home, 'Library/Application Support/skills-refiner/catalog.json'), 'utf8'));
   assert.equal(catalog.collections['better-skills'].operation_id, applied.operation_id);
   assert.equal(catalog.collections['better-skills'].source.resolved_revision, plan.source.revision);
-  assert.equal(catalog.collections['better-skills'].lifecycle.receipt_history.entry_count, 19);
+  assert.equal(catalog.collections['better-skills'].lifecycle.receipt_history.entry_count, 20);
   assert.equal(status.source.repository_id, 'yknothing/better-skills');
   assert.deepEqual(status.source.upstream_release, {
     status: 'declared', value: '0.2.0-dev', source_path: 'skills.json',
@@ -653,7 +778,7 @@ test('successor generation still binds content at an external preserved symlink 
   mkdirSync(externalTarget);
   writeFileSync(join(externalTarget, 'SKILL.md'), 'external preserved bytes\n');
   symlinkSync('../../external-preserved-skill', join(fixture.agentRoots[0], 'bs-prdefine'));
-  const sourceSkill = join(source, 'skills/bs-prdefine/SKILL.md');
+  const sourceSkill = join(source, 'skills/bs-ui-master/SKILL.md');
   writeFileSync(sourceSkill, `${readFileSync(sourceSkill, 'utf8')}\nSuccessor external generation.\n`);
   commitManagedSource(source, 'successor external generation');
   const successorPlan = compileManagedPlan({
@@ -686,14 +811,10 @@ test('successor generation does not treat a managed member descendant as the mem
   symlinkSync('../../.agents/skills/better-skills/bs-prdefine/references', collisionPath);
   writeFileSync(sourceReference, 'second descendant generation\n');
   commitManagedSource(source, 'member descendant successor generation');
-  const successorPlan = compileManagedPlan({
-    collectionId: 'better-skills', home: fixture.home, sourceRoot: source,
-    revision: managedRevision(source), now: '2026-07-20T02:00:00.000Z',
-  });
-  applyManagedPlan(successorPlan, successorPlan.plan_hash);
-  const status = statusManagedCollection({ collectionId: 'better-skills', home: fixture.home });
-  assert.equal(status.status, 'FILESYSTEM_READY', status.issues.join(', '));
-  assert.equal(status.management_attention.some(({ code }) => code === 'PRESERVED_COLLISION_SET_CHANGED'), true);
+  assert.throws(() => compileManagedPlan({
+    collectionId: 'better-skills', home: fixture.home, sourceRoot: source, revision: managedRevision(source),
+  }), { code: 'upgrade_route_conflict' });
+  assert.equal(readFileSync(join(collisionPath, 'detail.md'), 'utf8'), 'first descendant generation\n');
 });
 
 test('historical V2 profile remains interpretable and V2 to V4 undo restores the predecessor', (t) => {
@@ -752,15 +873,129 @@ test('historical V2 profile remains interpretable and V2 to V4 undo restores the
   assert.equal(undoManagedOperation({ home: fixture.home, operationId: first.operation_id, confirmation: first.operation_id }).status, 'RESTORED');
 });
 
-test('current 12-member Better plan remains interpretable by the 13-member controller', (t) => {
-  const { plan: candidatePlan } = planned(t);
-  const predecessorPlan = structuredClone(candidatePlan);
-  predecessorPlan.source.members = predecessorPlan.source.members.filter(({ name }) => name !== 'bs-uml-master');
-  predecessorPlan.plan_hash = computeManagedPlanHash(predecessorPlan);
-  assert.doesNotThrow(() => validateManagedPlan(predecessorPlan));
-  assert.equal(predecessorPlan.source.members.length, 12);
-  assert.equal(candidatePlan.source.members.length, 13);
-  assert.equal(candidatePlan.source.members.some(({ name }) => name === 'bs-uml-master'), true);
+test('equal bytes in an independent route still block a changed member', (t) => {
+  const { source, plan, fixture: { home, skillsRoot, agentRoots } } = planned(t);
+  applyManagedPlan(plan, plan.plan_hash);
+  const args = { collectionId: 'better-skills', sourceRoot: source, home };
+  const name = 'bs-goal-loop';
+  const target = join(plan.target.collection_root, name);
+  const file = join(source, 'skills', name, 'SKILL.md');
+  writeFileSync(file, readFileSync(file, 'utf8') + 'Updated instructions.');
+  commitManagedSource(source, 'revise goal loop');
+  symlinkSync(target, join(agentRoots[0], name));
+  const gemini = join(home, '.gemini/skills', name);
+  mkdirSync(dirname(gemini), { recursive: true });
+  cpSync(target, join(skillsRoot, name), { recursive: true });
+  const report = () => reviewManagedChanges(args).route_preflight;
+  assert.deepEqual(report().blockers.map((b) => b.reason), ['independent_copy', 'missing_direct_link']);
+  renameSync(join(skillsRoot, name), join(home, 'saved-goal'));
+  symlinkSync('../missing', gemini);
+  assert.equal(report().blockers[0].reason, 'unresolved_route');
+  unlinkSync(gemini);
+  symlinkSync(target, gemini);
+  assert.equal(report().status, 'clear');
+});
+
+test('Better registry blocks shadowing routes, rechecks before apply and restores the fourteen-member plan', (t) => {
+  const { source, plan, fixture: { home, skillsRoot, agentRoots } } = planned(t);
+  const args = { collectionId: 'better-skills', sourceRoot: source, home };
+  const first = applyManagedPlan(plan, plan.plan_hash);
+  const name = 'bs-windows-health-audit';
+  const separate = join(skillsRoot, name);
+  mkdirSync(separate);
+  writeFileSync(join(separate, 'SKILL.md'), 'independent copy');
+  const registry = join(source, 'skills.json');
+  const original = readFileSync(registry);
+  const doc = JSON.parse(original);
+  doc.skills['self-developed'][name] = { path: 'skills/' + name + '/SKILL.md' };
+  writeFileSync(registry, JSON.stringify(doc));
+  const member = join(source, 'skills', name);
+  mkdirSync(join(member, 'scripts'), { recursive: true });
+  writeFileSync(join(member, 'SKILL.md'), '---\nname: ' + name + '\ndescription: Use when checking Windows.\n---\n[tool](scripts/check.sh)\n');
+  writeFileSync(join(member, 'scripts/check.sh'), '#!/bin/sh\n', { mode: 0o755 });
+  const draft = reviewManagedChanges(args);
+  assert.equal(draft.next, 'review_draft');
+  assert.ok(draft.rows.some((r) => r.path === name + '/scripts/check.sh'));
+  commitManagedSource(source, 'register Windows audit');
+  const review = reviewManagedChanges(args);
+  assert.equal(review.next, 'review_routes');
+  assert.deepEqual(review.route_preflight.members, [name]);
+  assert.deepEqual(review.route_preflight.blockers.map((b) => b.reason), ['independent_copy', 'missing_direct_link']);
+  const compile = () => compileManagedPlan({ ...args, revision: managedRevision(source) });
+  assert.throws(compile, { code: 'upgrade_route_conflict' });
+  assert.equal(readFileSync(join(separate, 'SKILL.md'), 'utf8'), 'independent copy');
+  const saved = join(home, 'saved-copy');
+  renameSync(separate, saved);
+  const direct = join(agentRoots[0], name);
+  const target = join(plan.target.collection_root, name);
+  symlinkSync(join(home, 'absent') + '/../.agents/skills/better-skills/' + name, direct);
+  assert.throws(compile, { code: 'upgrade_route_conflict' });
+  unlinkSync(direct);
+  symlinkSync(target, direct);
+  const nested = join(home, '.config/opencode/skills', name);
+  mkdirSync(dirname(nested), { recursive: true });
+  // OpenCode can load the nested collection without a direct link.
+  assert.equal(reviewManagedChanges(args).next, 'review_upgrade');
+  const next = compileManagedPlan({ ...args, revision: managedRevision(source) });
+  assert.equal(next.source.members.length, 15);
+  assert.equal(next.preserved_collisions.find((r) => r.path === direct).disposition, 'preserve');
+  symlinkSync(saved, nested);
+  assert.throws(() => applyManagedPlan(next, next.plan_hash), { code: 'upgrade_route_conflict' });
+  assert.equal(statusManagedCollection(args).operation_id, first.operation_id);
+  assert.equal(readlinkSync(nested), saved);
+  unlinkSync(nested);
+  const second = applyManagedPlan(next, next.plan_hash);
+  const active = join(next.target.collection_root, name);
+  assert.equal(statusManagedCollection(args).member_count, 15);
+  assert.equal(statusManagedCollection(args).management_attention.some((a) => a.code === 'PRESERVED_COLLISION_SET_CHANGED'), false);
+  assert.equal(readFileSync(join(direct, 'SKILL.md'), 'utf8'), readFileSync(join(active, 'SKILL.md'), 'utf8'));
+  assert.equal(reviewManagedChanges(args).next, 'aligned');
+  for (const root of agentRoots) {
+    assert.equal(readFileSync(join(root, 'better-skills', name, 'scripts/check.sh'), 'utf8'), '#!/bin/sh\n');
+  }
+  unlinkSync(join(active, 'scripts/check.sh'));
+  assert.equal(statusManagedCollection(args).status, 'DRIFTED');
+  repairManagedCollection({ ...args, confirmation: second.operation_id });
+  assert.ok(lstatSync(join(active, 'scripts/check.sh')).mode & 0o111);
+  assert.equal(statusManagedCollection(args).status, 'FILESYSTEM_READY');
+  doc.skills['self-developed'][name].path = 'skills/bs-goal-loop/SKILL.md';
+  writeFileSync(registry, JSON.stringify(doc));
+  commitManagedSource(source, 'redirect Windows registry entry');
+  assert.throws(() => compileManagedPlan({ ...args, revision: managedRevision(source) }),
+    { code: 'registry_profile_mismatch' });
+  assert.equal(reviewManagedChanges(args).head_registry_matches_profile, false);
+  writeFileSync(registry, original);
+  commitManagedSource(source, 'drop Windows registry entry');
+  assert.throws(() => compileManagedPlan({ ...args, revision: managedRevision(source) }),
+    { code: 'registry_profile_reduction' });
+  const reduced = reviewManagedChanges(args);
+  assert.equal(reduced.head_registry_matches_profile, true);
+  assert.equal(reduced.next, 'review_registry');
+  assert.equal(undoManagedOperation({ home, operationId: second.operation_id, confirmation: second.operation_id }).status, 'RESTORED');
+  assert.equal(statusManagedCollection(args).operation_id, first.operation_id);
+  assert.equal(statusManagedCollection(args).member_count, 14);
+  assert.equal(existsSync(active), false);
+  assert.equal(readlinkSync(direct), target);
+  assert.equal(readFileSync(join(saved, 'SKILL.md'), 'utf8'), 'independent copy');
+});
+
+test('Better plans retain exact 12- and 13-member profiles when adding bs-goal-loop', (t) => {
+  const { plan } = planned(t);
+  assert.equal(plan.source.members.length, 14);
+  assert.deepEqual(plan.source.members.slice(-2).map(({ name }) => name), ['bs-uml-master', 'bs-goal-loop']);
+  for (const count of [12, 13]) {
+    const predecessorPlan = structuredClone(plan);
+    predecessorPlan.source.members.length = count;
+    const names = new Set(predecessorPlan.source.members.map(({ name }) => name));
+    predecessorPlan.legacy = predecessorPlan.legacy.filter(({ name }) => names.has(name));
+    predecessorPlan.projections = predecessorPlan.projections.filter(({ name }) => names.has(name));
+    predecessorPlan.plan_hash = computeManagedPlanHash(predecessorPlan);
+    assert.doesNotThrow(() => validateManagedPlan(predecessorPlan));
+  }
+  const invalid = structuredClone(plan);
+  invalid.source.members.splice(-2, 1);
+  invalid.plan_hash = computeManagedPlanHash(invalid);
+  assert.throws(() => validateManagedPlan(invalid), /compatible packaging profile/u);
 });
 
 test('upgrade transaction explicitly adopts allowlisted installer metadata and undo restores it', (t) => {
@@ -1453,4 +1688,53 @@ test('source inspection closes references originating from shared resources', (t
   assert.equal(committed.status, 0, committed.stderr);
   attestManagedRevision(source);
   assert.throws(() => inspectManagedSource({ collectionId: 'better-skills', sourceRoot: source, revision: managedRevision(source) }), /reference input/u);
+});
+
+test('retirement requires host policy, private deployment binding and absent projections', (t) => {
+  const { source, fixture: { home, skillsRoot, agentRoots }, plan } = planned(t, 'loopos');
+  const collectionId = 'loopos';
+  const status = () => statusManagedCollection({ home, collectionId });
+  const { operation_id: id } = applyManagedPlan(plan, plan.plan_hash);
+  const policy = JSON.parse(readFileSync(new URL('../references/runtime-policy.json', import.meta.url)));
+  delete policy.collections.loopos;
+  policy.retired_collections = [collectionId];
+  const path = join(skillsRoot, 'skill-hygiene/references/runtime-policy.json');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(policy), { mode: 0o600 });
+  const hash = 'sha256:' + createHash('sha256').update(readFileSync(path)).digest('hex');
+  const active = join(home, '.agents/skill-control/runtime-profile-active.json');
+  const bind = (digest) => writeFileSync(active, JSON.stringify({
+    schema_version: 'skills-refiner.runtime-profile.active.v1', profile_id: 'default',
+    operation_id: 'runtime-profile-111111111111', policy_digest: digest,
+    plan_hash: hash, deployment_digest: hash, managed_block_digest: hash, activated_at: plan.created_at,
+  }), { mode: 0o600 });
+  assert.equal(status().status, 'DRIFTED');
+  bind(hash);
+  assert.ok(status().issues.includes('RETIREMENT_EXPOSURE_CONFLICT'));
+  unlinkSync(path);
+  for (const root of agentRoots) unlinkSync(join(root, 'loopos'));
+  rmSync(plan.target.collection_root, { recursive: true });
+  assert.equal(status().status, 'DRIFTED');
+  writeFileSync(path, JSON.stringify(policy), { mode: 0o600 });
+  bind('sha256:' + '0'.repeat(64));
+  assert.ok(status().issues.includes('RETIREMENT_POLICY_UNCONFIRMED'));
+  const input = { home, collectionId, operationId: id, confirmation: id };
+  for (const action of [
+    () => compileManagedPlan({ home, collectionId, sourceRoot: source, revision: managedRevision(source) }),
+    () => applyManagedPlan(plan, plan.plan_hash), () => repairManagedCollection(input),
+    () => recoverManagedOperation(input), () => undoManagedOperation(input),
+  ]) assert.throws(action, { code: 'collection_retired' });
+  bind(hash);
+  assert.equal(status().status, 'RETIRED');
+  assert.equal(status().operation_id, id);
+  assert.equal(status().runtime_status, 'UNVERIFIED');
+  const alias = join(home, '.pi/agent/skills/alias');
+  mkdirSync(dirname(alias), { recursive: true });
+  symlinkSync(join(skillsRoot, 'loopos/loopos-goal'), alias);
+  assert.equal(status().status, 'DRIFTED');
+  unlinkSync(alias);
+  const receipt = JSON.parse(readFileSync(plan.receipt.path));
+  delete receipt.skills.loopos;
+  writeFileSync(plan.receipt.path, JSON.stringify(receipt));
+  assert.ok(status().issues.includes('SCOPED_RECEIPT_DRIFT'));
 });

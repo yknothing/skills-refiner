@@ -21,6 +21,7 @@ import {
   saveCoverageConfig,
   shouldRunWizard,
 } from './panorama-config.mjs';
+import { governanceSnapshot } from './panorama-governance.mjs';
 import { collectPanoramaInputs } from './panorama-collect.mjs';
 import { normalizePanoramaRows } from './panorama-normalize.mjs';
 import { attachGapClasses } from './panorama-gaps.mjs';
@@ -47,6 +48,14 @@ function printHelp() {
   --json            stdout 打印权威 JSON（仍默认写 latest.*，除非 --stdout-only）
   --skip-provenance-tree  转发给 skill-scan（默认开启）
   --no-skip-provenance-tree  关闭上述加速
+  --governance      核对所有已发现入口和技能目录的文件摘要
+  --history-local [--evidence-dir DIR] [--html]  只读本机控制器历史，按需补充带 SHA256SUMS 的目录
+  --compare-local BEFORE AFTER [--html]  仅比较同一机器的两份私有报告，按时间先后，输出到 stdout
+  --baseline <file> 与保留的全景 JSON 基线比较，自动启用 --governance
+  --selection-policy <file> 按 Agent、名称、物理路径和目录摘要核对本地选择
+  --observed-catalog <file> 配合选择策略读取独立采集的宿主目录
+  --supplement <file>  只读补充项目、插件和系统技能目录的明确清单
+  --magpie-library <file>  只读对照 Magpie 的 library.json，自动启用 --governance
   --hygiene-root <path>  显式指定 skill-hygiene 根目录
   --help, -h        显示帮助
 `;
@@ -69,6 +78,27 @@ export function parseArgv(argv) {
     hygieneRoot: null,
     help: false,
   };
+  if (argv.includes('--history-local')) {
+    const archives = [];
+    let format;
+    for (let i = 1; i < argv.length; i += 1) {
+      if (argv[i] === '--evidence-dir' && argv[i + 1] && !argv[i + 1].startsWith('-')) {
+        archives.push(resolve(argv[++i]));
+      } else if (!format && ['--json', '--html', '--stdout-only'].includes(argv[i])) {
+        format = argv[i];
+      } else throw new Error('历史核对仅接受 --history-local [--evidence-dir DIR] [--html]');
+    }
+    if (argv[0] !== '--history-local') throw new Error('历史核对不能与其他模式混用');
+    return { ...options, archives, stdoutOnly: true, html: format === '--html' };
+  }
+  if (argv.includes('--compare-local')) {
+    const [flag, before, after, format] = argv;
+    if (flag !== '--compare-local' || !before || !after || before.startsWith('-') || after.startsWith('-')
+        || argv.length > 4 || (format !== undefined && !['--html', '--json', '--stdout-only'].includes(format))) {
+      throw new Error('离线比较只接受 --compare-local BEFORE AFTER [--html]，不可与采集或分享选项混用');
+    }
+    return { ...options, stdoutOnly: true, reports: [resolve(before), resolve(after)], html: format === '--html' };
+  }
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
     switch (token) {
@@ -103,6 +133,21 @@ export function parseArgv(argv) {
         options.agents = argv[index];
         break;
       }
+      case '--governance':
+        options.governance = true;
+        break;
+      case '--selection-policy':
+      case '--observed-catalog':
+      case '--baseline':
+      case '--supplement':
+      case '--magpie-library': {
+        const key = token === '--selection-policy' ? 'selectionFile' : token === '--observed-catalog' ? 'catalogFile'
+          : token === '--baseline' ? 'baseline' : token === '--supplement' ? 'supplementFile' : 'library';
+        if (!argv[index + 1] || argv[index + 1].startsWith('-') || options[key]) throw new Error('需要唯一的文件路径');
+        options[key] = resolve(argv[++index]);
+        options.governance = true;
+        break;
+      }
       case '--hygiene-root': {
         index += 1;
         if (index >= argv.length) throw new Error('--hygiene-root 需要参数');
@@ -112,6 +157,14 @@ export function parseArgv(argv) {
       default:
         throw new Error(`未知参数: ${token}`);
     }
+  }
+  if (options.governance) {
+    if (options.agents && options.agents !== 'all') throw new Error('全局治理需要 --agents all');
+    if (options.share || options.copyCwd) throw new Error('治理明细仅支持私有输出');
+    if (options.catalogFile && !options.selectionFile) throw new Error('宿主目录需要配套选择策略');
+    if (options.baseline || options.selectionFile) options.stdoutOnly = true;
+    options.agents = 'all';
+    options.skipProvenanceTree = false;
   }
   return options;
 }
@@ -196,6 +249,47 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
     return EXIT_CODES.ok;
   }
 
+  if (options.archives) {
+    try {
+      const { readHistoryInputs } = await import('./panorama-history-input.mjs');
+      const { buildHistory } = await import('./panorama-history.mjs');
+      const history = buildHistory(readHistoryInputs(process.env.HOME, options.archives));
+      const output = options.html
+        ? (await import('./panorama-history-html.mjs')).renderHistoryHtml(history)
+        : JSON.stringify(history, null, 2);
+      process.stdout.write(output + '\n');
+      if (!history.operations.some((o) => o.activation)) {
+        process.stderr.write('[DEGRADED] 缺少已提交的配置生效回执。\n');
+        return EXIT_CODES.collectorFailed;
+      }
+      return EXIT_CODES.ok;
+    } catch (error) {
+      const reason = error.code === 'ERR_MODULE_NOT_FOUND' ? 'requires_sibling_skill_hygiene'
+        : /^[a-z0-9_]+$/u.test(error.message) ? error.message : error.code ?? 'invalid_input';
+      process.stderr.write(`[ERROR] 无法验证控制器历史 (${reason})，未启动采集。\n`);
+      return EXIT_CODES.invalid;
+    }
+  }
+  if (options.reports) {
+    try {
+      const { readComparison } = await import('./panorama-compare.mjs');
+      const result = readComparison(...options.reports);
+      const output = options.html
+        ? (await import('./panorama-html.mjs')).renderComparisonHtml(result)
+        : JSON.stringify(result.comparison, null, 2);
+      process.stdout.write(output + '\n');
+      if (result.reports.some((d) => d.collectors.status !== 'COMPLETE' || d.governance?.complete === false)) {
+        process.stderr.write('[DEGRADED] 报告不完整，仅供局部核对。\n');
+        return EXIT_CODES.collectorFailed;
+      }
+      return EXIT_CODES.ok;
+    } catch (error) {
+      const reason = /^[a-z0-9_]+$/u.test(error.message) ? error.message : 'invalid_input';
+      process.stderr.write(`[ERROR] 无法比较两份本地报告 (${reason})。请核对格式、来源与先后顺序。\n`);
+      return EXIT_CODES.invalid;
+    }
+  }
+
   const home = resolve(process.env.HOME ?? '');
   if (!home || !existsSync(home)) {
     process.stderr.write('[ERROR] HOME 无效\n');
@@ -246,6 +340,13 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
 
   let written;
   try {
+    if (options.governance) {
+      doc.governance = governanceSnapshot({
+        doc, scan: collected.scan, home, library: options.library, baseline: options.baseline,
+        selectionFile: options.selectionFile, catalogFile: options.catalogFile,
+        receiptCheck: !options.skipProvenanceTree, supplementFile: options.supplementFile,
+      });
+    }
     written = writePanoramaOutputs({
       home,
       doc,
@@ -273,6 +374,14 @@ export async function runPanoramaCli(argv = process.argv.slice(2)) {
       process.stdout.write(`  可分享 HTML: ${written.shareHtmlPath}\n`);
     }
     process.stdout.write(`条目 ${doc.summary.total}；齐全 ${doc.summary.gap_counts['齐全']}；缺口见报告。\n`);
+  }
+  if (doc.governance) {
+    const { comparison, complete } = doc.governance;
+    if (!complete || comparison?.status === 'incomplete') {
+      process.stderr.write('[DEGRADED] 治理证据不完整或基线范围不同。\n');
+      return EXIT_CODES.collectorFailed;
+    }
+    if (comparison?.status === 'changed' || doc.governance.mismatched_pins || doc.governance.selection_audit?.review) return 4;
   }
   if (collected.collectorStatus !== 'COMPLETE') {
     process.stderr.write(`[DEGRADED] 收集器不完整: ${collected.degradedReasons.join(', ')}\n`);

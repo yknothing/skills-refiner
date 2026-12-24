@@ -115,9 +115,10 @@ function filesystemTruth(managedCollections) {
     collection_id: collection.collection_id ?? null,
     result: collection.status ?? 'UNVERIFIED',
   }));
-  if (statuses.length === 0) return { result: 'unverified', collections: [] };
+  const active = statuses.filter(({ collection_id: id, result }) => id !== 'loopos' || result !== 'RETIRED');
+  if (active.length === 0) return { result: 'unverified', collections: statuses };
   return {
-    result: statuses.every(({ result }) => result === 'FILESYSTEM_READY') ? 'pass' : 'fail',
+    result: active.every(({ result }) => result === 'FILESYSTEM_READY') ? 'pass' : 'fail',
     collections: statuses,
   };
 }
@@ -311,6 +312,13 @@ export function renderPanoramaMarkdown(doc) {
   lines.push('');
   lines.push('阅读顺序：总览与缺口数量 → 运行时事实 → 按缺口评估 → 按需展开完整来源证据。');
   lines.push('');
+  if (doc.governance) {
+    const g = doc.governance;
+    lines.push('## 来源与版本核对', '',
+      '已核对目录 ' + g.physical_trees + '，缺少来源的入口 ' + g.unknown_origin + '，失效入口 ' + g.broken + '。',
+      '摘要缺口 ' + g.gaps.length + '，对比状态 ' + (g.comparison?.status ?? '未比较') + '。',
+      '逐入口摘要与分发选择见本次全景 JSON。', '');
+  }
   lines.push('## 总览');
   lines.push('');
   lines.push(`条目总数：${doc.summary.total}`);

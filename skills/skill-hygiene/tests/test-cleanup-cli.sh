@@ -1377,6 +1377,31 @@ assert_eq "committed-prefix wrapper preserves batch error" "skills-refiner.clean
 assert_eq "committed-prefix wrapper preserves exact committed IDs" "true" "$(jq '.apply_outcome.committed_transaction_ids == [.post_scan.items[].transaction_id]' "$stdout_file")"
 assert_eq "committed-prefix post-scan verifies only one committed item" "1" "$(jq '.post_scan.items | length' "$stdout_file")"
 
+nested_home="$SANDBOX/nested-home"
+mkdir -p "$nested_home/.agents/skills" "$nested_home/.claude/skills"
+ln -s /missing "$nested_home/.claude/skills/out-of-scope"
+for root in .pi/agent/skills .config/agents/skills .config/devin/skills \
+    .config/github-copilot/skills .config/opencode/skills \
+    .gemini/antigravity/skills .gemini/antigravity-ide/skills; do
+    mkdir -p "$nested_home/$root"
+    ln -s ../../../.agents/skills/missing "$nested_home/$root/missing"
+done
+ln -s ../../../.agents/skills/missing "$nested_home/.pi/agent/skills/alias"
+run_capture "$stdout_file" "$stderr_file" env SKILLS_REFINER_NODE_BIN="$NODE24_BIN" HOME="$nested_home" \
+    "$LAUNCHER" cleanup review --nested-projections-only --json
+assert_eq "nested review exits cleanly" "0" "$RUN_STATUS"
+assert_eq "nested review excludes unrelated roots" "8" "$(jq '.candidates | length' "$stdout_file")"
+assert_eq "nested alias stays protected" "review_only" "$(jq -r '.candidates[] | select(.entry_path|endswith("/alias")) | .mutation_eligibility' "$stdout_file")"
+cp "$stdout_file" "$review_file"
+jq '{schema_version:"skills-refiner.cleanup.retire-paths.v1",review_fingerprint:.review_fingerprint,entry_paths:[.candidates[] | select(.mutation_eligibility=="eligible") | .entry_path]}' \
+    "$review_file" >"$selector_file"
+run_capture "$stdout_file" "$stderr_file" env SKILLS_REFINER_NODE_BIN="$NODE24_BIN" HOME="$nested_home" \
+    "$LAUNCHER" cleanup plan --nested-projections-only --review "$review_file" --retire-paths "$selector_file" --json
+assert_eq "nested plan selects seven direct same-name links" "7" "$(jq '.items | length' "$stdout_file")"
+run_capture "$stdout_file" "$stderr_file" env SKILLS_REFINER_NODE_BIN="$NODE24_BIN" HOME="$nested_home" \
+    "$LAUNCHER" cleanup review --nested-projections-only --scan "$scan_file" --json
+assert_eq "nested review rejects offline evidence" "2" "$RUN_STATUS"
+
 assert_eq "all cleanup CLI assertions" "0" "$FAIL"
 printf '%s tests passed\n' "$PASS"
 [ "$FAIL" -eq 0 ] || exit 1

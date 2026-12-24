@@ -49,9 +49,16 @@ const definitions = {
       'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
       'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
       'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
-      'bs-uml-master',
+      'bs-uml-master', 'bs-goal-loop',
     ].map((name) => ({ name, sourcePath: `skills/${name}` })),
+    releaseExtensions: [{ name: 'bs-windows-health-audit', sourcePath: 'skills/bs-windows-health-audit' }],
     compatibleMemberProfiles: [
+      [
+        'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
+        'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
+        'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
+        'bs-uml-master',
+      ].map((name) => ({ name, sourcePath: `skills/${name}` })),
       [
         'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
         'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
@@ -100,12 +107,17 @@ function freezeSpec(collectionId, value) {
       || value.sourceUrl.toLowerCase() !== `https://github.com/${value.repositoryId}.git`.toLowerCase()
       || !RELATIVE_PATH.test(value.manifestPath) || !validVersionRule) throw new Error(`invalid collection spec: ${collectionId}`);
   const members = value.members.map((member) => Object.freeze({ ...member }));
+  // Only named release profiles can authorize new packages. Old profiles are read-only.
+  const releaseProfiles = [Object.freeze(members)];
+  if (value.releaseExtensions) {
+    releaseProfiles.push(Object.freeze([...members, ...value.releaseExtensions.map((m) => Object.freeze({ ...m }))]));
+  }
   const compatibleMemberProfiles = value.compatibleMemberProfiles.map((profile) => profile.map((member) => Object.freeze({ ...member })));
   const rejectedMembers = value.rejectedMembers.map((member) => Object.freeze({ ...member }));
   const invalidMemberProfile = (profile) => new Set(profile.map(({ name }) => name)).size !== profile.length
     || new Set(profile.map(({ sourcePath }) => sourcePath)).size !== profile.length
     || profile.some(({ name, sourcePath }) => !NAME.test(name) || !RELATIVE_PATH.test(sourcePath));
-  if (invalidMemberProfile(members) || compatibleMemberProfiles.some(invalidMemberProfile)
+  if (releaseProfiles.some(invalidMemberProfile) || compatibleMemberProfiles.some(invalidMemberProfile)
       || invalidMemberProfile(rejectedMembers)
       || rejectedMembers.some(({ name, sourcePath, reason }) => reason !== 'invalid_portable_yaml'
         || members.some((member) => member.name === name || member.sourcePath === sourcePath))) {
@@ -135,10 +147,11 @@ function freezeSpec(collectionId, value) {
   return Object.freeze({
     collectionId,
     ...value,
-    members: Object.freeze(members),
+    members: releaseProfiles[0],
+    releaseProfiles: Object.freeze(releaseProfiles),
     memberProfiles: Object.freeze([
       ...compatibleMemberProfiles.map((profile) => Object.freeze(profile)),
-      Object.freeze([...members]),
+      ...releaseProfiles,
     ]),
     rejectedMembers: Object.freeze(rejectedMembers),
     upstreamVersion: value.upstreamVersion === null ? null : Object.freeze({ ...value.upstreamVersion }),

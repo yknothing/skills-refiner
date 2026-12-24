@@ -50,7 +50,12 @@ export function makeManagedSource(root, collectionId) {
     write(join(source, 'tools/check-patterns.sh'), '#!/bin/sh\nexit 0\n');
   }
   if (spec.manifestPath === 'pyproject.toml') write(join(source, spec.manifestPath), '[project]\nname="fixture"\nversion="0.2.1"\n');
-  else if (spec.manifestPath === 'skills.json') write(join(source, spec.manifestPath), '{"name":"better-skills","version":"0.2.0-dev"}\n');
+  else if (spec.manifestPath === 'skills.json') {
+    const entries = spec.members.map(({ name, sourcePath }) => [name, { path: `${sourcePath}/SKILL.md` }]);
+    write(join(source, spec.manifestPath), JSON.stringify({
+      name: 'better-skills', version: '0.2.0-dev', skills: { 'self-developed': Object.fromEntries(entries) },
+    }));
+  }
   else write(join(source, spec.manifestPath), `# ${collectionId}\n`);
   const env = {
     ...process.env,

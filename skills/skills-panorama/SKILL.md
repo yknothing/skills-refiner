@@ -55,6 +55,100 @@ JSON 是契约权威；Markdown 和 HTML 给人读，三者携带同一 `generat
 
 若任一收集器未完整成功，CLI 仍会在事实可解析时生成报告，但写明 `collectors.status: DEGRADED`、保留结构化 blocker，并以退出码 `3` 结束。调用方不得把“报告已生成”误当成“收集完整”。
 
+## 离线比较已有全景
+
+用户已提供同一机器、同一用户路径域的两份私有全景 JSON 时，优先直接比较。
+先确认来源和规范化口径一致，跨机器、脱敏副本或来源不明时不要自动关联。
+使用当前仓库的入口或确认已包含此功能的安装版本。需要 Node 24。
+
+```bash
+bash skills/skills-panorama/bin/skill-panorama.sh --compare-local BEFORE.json AFTER.json
+(umask 077 && set -C && bash skills/skills-panorama/bin/skill-panorama.sh --compare-local BEFORE.json AFTER.json --html > comparison.html)
+```
+
+按时间先后提供两份 `skills-refiner.panorama.v2`。只读这两个输入，不调用采集器，
+不写 `latest.*` 或配置。默认向 stdout 输出 [比较契约](references/comparison.schema.json)，
+`--html` 输出含真实路径的私有交互页面。示例的重定向仅用于私有目录的新文件。
+不要重定向到输入文件、共享目录或仓库。退出 0 表示完成比较，2 表示输入无效，
+3 表示证据降级。单侧观察不能判定删除，重复目标或不能唯一对齐的变体需回看原报告。
+按名称和实际目标对照，分开解释正文、同源成员树及来源修订。没有来源证明时，
+树和修订保持未知。一个目标可能关联多个入口，投影改指向要同时检查新旧目标。
+宿主证据仅代表报告记录的时间和环境，不代表当前加载、写入授权或交接成功。
+
+## 从版本计划核对历史发现
+
+从本机读取已保存的控制器记录与不可变探针。需要同一版本的相邻 `skill-hygiene` 和 Node 24。
+不读取会话正文，不运行 Agent，不写状态。用以下入口替代重新采集历史。两种输出均只写 stdout。
+
+```bash
+bash skills/skills-panorama/bin/skill-panorama.sh --history-local
+bash skills/skills-panorama/bin/skill-panorama.sh --history-local --evidence-dir DIR --html
+```
+
+仅在需要补充历史时传入已核实的私有目录，可重复指定。每个 DIR 必须包含 `SHA256SUMS`。
+只核对清单中本层的 `runtime-{codex,claude,cursor}.json`、`host-{codex,claude,cursor}.json`、
+`*-catalog.json`、`hosts.json` 和下述可选记录。摘要只核对内容，不能证明来源可信或版本绑定。
+独立目录可由同级 `skill-hygiene/bin/skills-refiner runtime discover --adapter claude --json`
+生成，支持 codex、claude、cursor。保持工作目录与 PATH，单独设置 `SKILLS_REFINER_NODE_BIN`。
+在专用私有目录使用 `--output DIR/claude-catalog.json`，按宿主命名，并在 DIR 中执行
+`shasum -a 256 -- *-catalog.json > SHA256SUMS`（仅新目录）。目录查询返回 10 时查看
+`outcome`。受阻时名称数未知，不得把独立目录交给 `runtime record`。
+
+- `bodies` 单列 `pi-body.json`、`kilo-body.json` 和 `{codex,claude}-isolated-body.json`
+  的正文摘要及读取结果。隔离调用的多次请求合并为一条，缺少身份时不猜测名称。
+- `workspace-usage.json` 来自可选的 `skill-debug/bin/skill-usage.py --agents codex cursor claude opencode droid`。
+  在目标工作目录运行。仅导入核对后的摘要，不附带原始会话。OpenCode、Claude、Factory Droid 的工具调用和
+  Cursor、Codex 的文件读取分别计入调用、正文记录。部分读取不算完整加载。测试调用也会被统计。
+  Droid 回执若包含入口与正文摘要，按同一集合提交且已生效后的窗口，比对计划登记路径及本地不可变成员的正文。
+  后继计划开始即截断窗口。归档缺失、改写后摘要不同、跨窗口或路径不符均不匹配。多个版本共用正文会单独标注。
+  历史回放使用当前可核验的归档，不能仅据此认定包版本、自然采用或操作成功。
+- `*-changes.json` 来自同级控制器的 `collection changes ID --source DIR --json`，文件名使用小写字母、数字和连字符。
+  报告核对提交过的操作与来源版本，保留采集时的本地候选状态，不代表当前部署或升级许可。
+- `invocations` 还接受显式选择的 `claude-skill-events.json` 元数据数组。只保留主会话的
+  `sessionId`、`cwd`、UTC 毫秒 `timestamp`、`type` 与单项 `message.content`。
+  assistant 的 `tool_use` 保留 `name=Skill`、`id` 和 `input.skill`，user 的 `tool_result`
+  保留 `tool_use_id` 和布尔 `is_error`。不传原始会话、参数正文或结果正文。
+  同会话、目录、调用 ID 且先请求后返回，才区分成功和失败。仅有请求不算成功。
+  不自动采集会话。没有事件保持待证，工具返回成功也不证明任务完成。
+输出含真实目录、版本和宿主信息，不可分享或存入仓库。历史已知不完整时说明遗漏范围。
+
+- `skills-refiner.discovery-history.v1` 中 `operations` 按配置列出回执和分宿主的首次、末次及全部观测。
+  `versions` 保留集合计划、提交和已找到的生效时间，回滚、恢复、退役单列。旧指针不能恢复退役。
+- 仅在配置提交后、下次生效前关联，遇非提交后继提前截断。前测只取计划前同工作目录与同类会话。
+  名称变化只描述受管范围，Home 观测不能代替项目内观测。
+- Codex 核对禁用路径、配置及可比受管路径，Claude 核对计划链接及名称，Cursor 使用探针保存的预期且仅观察。
+  预期创建链接时，Claude 旧根摘要仅代表变更前。超时不算发现，进程非零与目录可解析分开记录。
+- `archives` 仅给出历史同名候选。镜像、隔离与普通目录不能替代带绑定的探针。
+  `coverage` 是原清单备注。`unassigned` 记录旧格式或落在窗口外的证据。没有后测保持待证。
+- 退出 0 表示完成历史核对，记录仍可能受阻。2 表示输入无效或校验失败，3 表示没有生效配置或运行环境不可用。
+  仅提供历史事实，不证明当前加载、正文读取、路由、交接、版本授权或任务成功。
+
+## 比较全局来源与版本
+
+使用 Node 24 配合 `--governance --stdout-only` 生成一次私有 JSON 观察。指定
+`--baseline FILE` 时，读取上一份独立保存的 JSON，并只向标准输出写入结果。治理报告禁止分享和自动复制。不要把唯一基线放在会被覆盖的
+`latest.json`，也不要把输出重定向回基线本身。默认的局部视图与快速模式保持原样。
+治理模式选择全部发现的 Agent，启用安装记录的目录校验，按入口路径保留版本、
+来源证据、原始链接、实际目录及整个文件树的 SHA-256。仅共享真实目录的入口复用
+目录摘要。没有可信修订号时保留空值，不能用抓取日期、产品版本或同名项目代替。
+检查失败或范围变化返回 3，完整对比发现变化返回 4。退出 0 不表示已通过安全审查。
+
+可选 `--magpie-library FILE` 只对照指定 library.json 中技能分发选择与常见宿主入口。
+同一目标不证明管理权或运行时加载。缺失、自定义路径和未知 Agent 需要另行核对。
+可选 `--supplement FILE` 接受本机已审核的 JSON 数组，例如
+`[{"scope":"plugin","path":"/absolute/skill-directory"}]`。范围可为 plugin、
+project、system 或 collection。只传实际技能目录，不传项目根或未经审核的清单。
+常见插件缓存路径中的市场、包名和版本目录只作为本地标识。
+这些额外路径仅进入版本观察，不自动进入分发、修复、卸载或原生加载结论。
+更换范围时需要重新审阅。各目录摘要包含脚本、资源、权限和附带依赖，排除根 .git
+及 .DS_Store。子链接、特殊文件或超出限额时报告缺口，不能把摘要当作可信上游证明。
+
+对 project 可在清单条目中增加可选对象 `pin`。先独立核验本地提交的完整文件列表、
+每个文件的字节与可执行位，并查明额外文件。仅在一致时记录 `repository_id`
+（owner/repo）、`revision`（完整 Git SHA-1）、`source_path`（仓库内目录）及
+`tree_sha256`（本工具的目录摘要）。本地匹配只证明内容与指定基线相符，不能认证上游。
+内容不符时保留旧值并报告 mismatch，完整扫描返回 4。不得用当前 HEAD 自动刷新基线。
+
 ## 固定页面 / Canvas 模板
 
 生成或更新全景页面时，使用 [templates/report.html](templates/report.html) 与
@@ -148,3 +242,11 @@ JSON 是契约权威；Markdown 和 HTML 给人读，三者携带同一 `generat
 | `skill-debug` | 探针/观测补充（非 V1 必需） |
 
 字段对照全文：[references/field-glossary.md](references/field-glossary.md)
+
+## 同名技能选择核验
+
+给 `--selection-policy` 传入私有 JSON 数组，每项包含 `agent`、`name`、物理目录绝对路径 `target` 和核准的 `tree_sha256`。同一宿主和名称只允许一条规则。对不同宿主、项目或运行模式使用独立标识。按已验证的工作流选择版本，保留其他副本。禁止根据名称、版本排序或缓存路径推断生效版本。
+
+用 `--observed-catalog` 传入本次独立采集的宿主目录数组，每项包含 `agent`、`name`、技能目录绝对路径 `path`。只有命令名时填 null。输出仅到标准输出。查看 `governance.selection_audit`。同目标别名可合并，多个物理目标、缺失证据、目标改变、内容变化或未登记重复条目都需复核。完整扫描下有待复核项返回 4。目录匹配仅说明所给目录与当前文件吻合，无法证明采集时间、正文加载或任务执行。
+
+集合有本地修订时，可在私有 `--supplement` 清单中为同一个 `collection` 的全体物理成员登记 `pin`。每项提供同一 `repository_id`、本地提交 `revision`、原始 INDEX.json 的 `index_sha256`，以及独立的 `source_path`、部署目录的 `tree_sha256`。先从 Git 对象逐文件核对部署副本和生成文件，再登记。核验仅比较登记与磁盘，保留控制器状态及上游版本。任一成员不匹配时，整组需复核。

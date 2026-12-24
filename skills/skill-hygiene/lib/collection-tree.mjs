@@ -4,7 +4,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 
-function walk(root, current, hash, fail, ignoredBasenames) {
+function walk(root, current, hash, fail, ignoredBasenames, readBytes) {
   const entries = readdirSync(current, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'en'));
   for (const entry of entries) {
     if (ignoredBasenames.has(entry.name)) continue;
@@ -17,23 +17,23 @@ function walk(root, current, hash, fail, ignoredBasenames) {
     if (stat.isSymbolicLink()) fail('source_symlink', `tree contains symlink: ${path}`);
     if (stat.isDirectory()) {
       hash.update(`d\0${rel}\0${stat.mode & 0o777}\0`);
-      walk(root, path, hash, fail, ignoredBasenames);
+      walk(root, path, hash, fail, ignoredBasenames, readBytes);
     } else if (stat.isFile()) {
       hash.update(`f\0${rel}\0${stat.mode & 0o777}\0${stat.size}\0`);
-      hash.update(readFileSync(path));
+      hash.update(readBytes(path));
       hash.update('\0');
     } else fail('unsafe_tree_entry', `tree contains unsupported entry: ${path}`);
   }
 }
 
-export function computeTreeDigest(root, fail, { ignoredBasenames = [] } = {}) {
+export function computeTreeDigest(root, fail, { ignoredBasenames = [], readBytes = readFileSync } = {}) {
   if (typeof fail !== 'function') throw new TypeError('computeTreeDigest requires a fail callback');
   if (!isAbsolute(root)) fail('unsafe_path', 'tree root must be absolute');
   let stat;
   try { stat = lstatSync(root); } catch { fail('missing_path', `tree root is missing: ${root}`); }
   if (stat.isSymbolicLink() || !stat.isDirectory() || realpathSync(root) !== root) fail('unsafe_path', `tree root must be a canonical real directory: ${root}`);
   const hash = createHash('sha256');
-  walk(root, root, hash, fail, new Set(ignoredBasenames));
+  walk(root, root, hash, fail, new Set(ignoredBasenames), readBytes);
   return `sha256:${hash.digest('hex')}`;
 }
 

@@ -12,7 +12,7 @@ import { buildCollectionPlan } from '../lib/collection-contract.mjs';
 import { collectionSpec } from '../lib/collection-specs.mjs';
 import { buildManagedPlan } from '../lib/managed-collection-contract.mjs';
 import {
-  parseClaudeInitCatalog, parseCodexPromptCatalog, parseCodexPromptCatalogEntries, probeRuntime,
+  discoverRuntime, parseClaudeInitCatalog, parseCodexPromptCatalog, parseCodexPromptCatalogEntries, probeRuntime,
 } from '../lib/runtime-adapters.mjs';
 import {
   collectRuntimeBinding, computeEvidenceId, currentRuntimeAdapterVersion, DEFAULT_RUNTIME_POLICY,
@@ -52,7 +52,7 @@ const MEMBERS = {
     'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
     'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
     'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
-    'bs-uml-master',
+    'bs-uml-master', 'bs-goal-loop',
   ],
   loopos: [
     'loopos', 'loopos-accept', 'loopos-benchmark', 'loopos-compile', 'loopos-doctor',
@@ -444,7 +444,7 @@ test('policy derives host-specific expected catalogs from exact INDEX member set
   try {
     const codex = collectRuntimeBinding({ home, adapter: 'codex' });
     assert.deepEqual(codex.expected_names, EXPECTED_CODEX);
-    assert.equal(codex.expected_names.length, 16);
+    assert.equal(codex.expected_names.length, 17);
     assert.equal(codex.expected_names.includes('bs-uml-master'), true);
     assert.match(codex.deployment.collection_control_digest, /^sha256:[0-9a-f]{64}$/u);
     assert.match(codex.collections[0].plan_hash, /^sha256:[0-9a-f]{64}$/u);
@@ -457,6 +457,87 @@ test('policy derives host-specific expected catalogs from exact INDEX member set
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+function retirementPolicy(home) {
+  const policyPath = join(home, 'retired.json');
+  const policy = JSON.parse(readFileSync(DEFAULT_RUNTIME_POLICY, 'utf8'));
+  delete policy.collections.loopos;
+  policy.retired_collections = ['loopos'];
+  writeFileSync(policyPath, JSON.stringify(policy));
+  return { policyPath, policy };
+}
+
+test('LoopOS retirement requires explicit policy and absence from shared and adapter roots', () => {
+  const home = fixtureHome();
+  try {
+    const { policyPath, policy } = retirementPolicy(home);
+    const bind = (adapter) => collectRuntimeBinding({ home, adapter, policyPath });
+    const shared = join(home, '.agents', 'skills', 'loopos');
+    assert.throws(() => bind('claude'), { code: 'collection_root_drift' });
+    rmSync(shared, { recursive: true });
+    assert.throws(() => collectRuntimeBinding({ home, adapter: 'codex' }), { code: 'collection_missing' });
+    assert.deepEqual(bind('codex').expected_names, EXPECTED_CODEX.filter((name) => name !== 'loopos'));
+    assert.equal(bind('cursor').expected_names.includes('loopos-review'), false);
+    for (const [adapter, path, target] of [
+      ['cursor', '.cursor/skills-cursor/loopos', 'missing'],
+      ['claude', '.claude/skills/loopos-review', 'missing'],
+      ['codex', '.codex/skills/alias', join(shared, 'loopos')],
+      ['claude', '.agents/skills/loopos', 'missing'],
+    ]) {
+      const link = join(home, path);
+      mkdirSync(join(link, '..'), { recursive: true });
+      symlinkSync(target, link);
+      assert.throws(() => bind(adapter), { code: 'collection_root_drift' });
+      rmSync(link);
+    }
+    for (const retired of [undefined, null, [], 'loopos', ['loopos', 'loopos'], ['langcraft']]) {
+      writeFileSync(policyPath, JSON.stringify({ ...policy, retired_collections: retired }));
+      assert.throws(() => bind('codex'), { code: 'invalid_runtime_policy' });
+    }
+    delete policy.collections.langcraft;
+    writeFileSync(policyPath, JSON.stringify(policy));
+    assert.throws(() => bind('codex'), { code: 'invalid_runtime_policy' });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('LoopOS retirement binds three exact collections and invalidates earlier evidence', () => {
+  const home = fixtureHome();
+  try {
+    const { policyPath } = retirementPolicy(home);
+    const probe = (names, path) => probeRuntime({
+      home, adapter: 'codex', policyPath: path,
+      runner: () => ({ status: 0, stdout: codexPrompt(names, home), stderr: '' }),
+    });
+    const original = probe(EXPECTED_CODEX);
+    recordRuntimeEvidence({ home, evidence: original, confirmation: original.evidence_id });
+    rmSync(join(home, '.agents', 'skills', 'loopos'), { recursive: true });
+    const stale = runtimeStatus({ home, policyPath }).adapters.codex;
+    assert.equal(stale.status, 'STALE');
+    assert.match(stale.reason, /policy_changed/u);
+    assert.match(stale.reason, /collection_binding_changed/u);
+    assert.throws(() => recordRuntimeEvidence({
+      home, evidence: original, confirmation: original.evidence_id, policyPath,
+    }), { code: 'runtime_evidence_binding_mismatch' });
+    assert.equal(probe(EXPECTED_CODEX, policyPath).observations.catalog.policy_conformance, 'fail');
+    const current = probe(EXPECTED_CODEX.filter((name) => name !== 'loopos'), policyPath);
+    assert.deepEqual(current.artifact_binding.collections.map((item) => item.collection_id),
+      ['prodcraft', 'better-skills', 'langcraft']);
+    assert.equal(current.observations.catalog.policy_conformance, 'pass');
+    for (const evidence of [original, current]) {
+      const forged = structuredClone(evidence);
+      forged.artifact_binding = (evidence === original ? current : original).artifact_binding;
+      forged.evidence_id = computeEvidenceId(forged);
+      assert.throws(() => validateRuntimeEvidence(forged), { code: 'invalid_runtime_evidence' });
+    }
+    const relabeled = structuredClone(original);
+    relabeled.deployment_binding = current.deployment_binding;
+    relabeled.artifact_binding = current.artifact_binding;
+    relabeled.evidence_id = computeEvidenceId(relabeled);
+    assert.throws(() => validateRuntimeEvidence(relabeled), { code: 'invalid_runtime_evidence' });
+    recordRuntimeEvidence({ home, evidence: current, confirmation: current.evidence_id, policyPath });
+    assert.equal(runtimeStatus({ home, policyPath }).adapters.codex.status, 'CATALOG_ONLY');
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('Codex config must exist as an owner-private real file', () => {
@@ -1028,12 +1109,77 @@ test('historical host metadata remains valid evidence shape and becomes stale on
   }
 });
 
-test('Claude CLI version and native init build are distinct bindings', () => {
+const localResult = {
+  type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0, num_turns: 0,
+  duration_api_ms: 0, modelUsage: {},
+  usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+};
+
+test('discovery is independent of drift, never recordable and requires a complete local command', () => {
+  const home = fixtureHome();
+  try {
+    writeFileSync(join(home, '.agents', 'skills', 'langcraft', 'langcraft', 'SKILL.md'), 'local edits');
+    let calls = 0;
+    const init = JSON.stringify({ type: 'system', subtype: 'init', skills: ['tool'], claude_code_version: '2.1.250' });
+    const options = (events, status = 0) => ({
+      home, adapter: 'claude', versionResolver: () => '2.1.250 (Claude Code)',
+      runner: (_, args) => {
+        calls++;
+        assert.deepEqual(args, ['-p', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '/skills']);
+        return { status, stdout: [init, ...events.map((e) => JSON.stringify(e))].join('\n'), stderr: 'private-detail' };
+      },
+    });
+    assert.throws(() => probeRuntime(options([localResult])), { code: 'collection_member_drift' });
+    assert.equal(calls, 0);
+    const result = discoverRuntime(options([localResult]));
+    assert.equal(result.outcome, 'pass');
+    assert.equal(result.rows[0].name, 'tool');
+    assert.equal(result.binding, 'unbound');
+    assert.equal(result.usage, 'unverified');
+    assert.doesNotMatch(JSON.stringify(result), /private-detail/u);
+    assert.throws(() => validateRuntimeEvidence(result));
+    for (const events of [[], [localResult, localResult], ...[
+      { is_error: true }, { num_turns: 1 }, { total_cost_usd: 1 }, { modelUsage: { other: {} } },
+      { duration_api_ms: 1 }, { usage: { ...localResult.usage, input_tokens: 1 } },
+    ].map((patch) => [{ ...localResult, ...patch }])]) {
+      const failed = discoverRuntime(options(events));
+      assert.equal(failed.probe_result.decoding.error_code, 'local_result_invalid');
+      assert.deepEqual(failed.rows, []);
+    }
+    assert.equal(discoverRuntime(options([localResult], 1)).outcome, 'blocked');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('native catalog evidence cannot be recorded or reused from a different working directory', () => {
+  const home = fixtureHome();
+  const original = process.cwd();
+  try {
+    for (const adapter of ['claude', 'codex']) {
+      const init = { type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' };
+      const stdout = adapter === 'codex' ? codexPrompt(EXPECTED_CODEX, home)
+        : [init, localResult].map((x) => JSON.stringify(x)).join('\n');
+      const evidence = probeRuntime({ home, adapter, runner: () => ({ status: 0, stdout }) });
+      const record = () => recordRuntimeEvidence({ home, evidence, confirmation: evidence.evidence_id });
+      record();
+      process.chdir(home);
+      assert.throws(record, { code: 'runtime_evidence_stale' });
+      const stale = runtimeStatus({ home }).adapters[adapter];
+      assert.equal(stale.status, 'STALE');
+      assert.match(stale.reason, /workspace_changed/u);
+      process.chdir(original);
+    }
+  } finally {
+    process.chdir(original);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Claude local menu requires clean exit while historical post-init failures remain readable', () => {
   const home = fixtureHome();
   try {
     const runner = () => ({
       status: 1,
-      stdout: `${JSON.stringify({ type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' })}\n`,
+      stdout: `${JSON.stringify({ type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250' })}\n${JSON.stringify(localResult)}\n`,
       stderr: 'Operation not permitted (os error 1)',
     });
     const evidence = probeRuntime({
@@ -1047,11 +1193,25 @@ test('Claude CLI version and native init build are distinct bindings', () => {
     assert.equal(evidence.probe_result.execution.outcome, 'exit_nonzero');
     assert.equal(evidence.probe_result.execution.failure_class, 'permission_denied');
     assert.equal(evidence.probe_result.decoding.outcome, 'parsed');
-    assert.equal(evidence.observations.catalog.probe_outcome, 'pass');
-    assert.equal(evidence.probe.auth_state, 'post_init_nonzero');
+    assert.equal(evidence.observations.catalog.probe_outcome, 'blocked');
+    assert.equal(evidence.probe.auth_state, 'blocked');
+    const success = probeRuntime({
+      home, adapter: 'claude', runner: () => ({ ...runner(), status: 0 }),
+      versionResolver: () => '2.1.250 (Claude Code)',
+    });
+    assert.equal(success.probe.auth_state, 'unverified');
+    assert.equal(success.observations.catalog.probe_outcome, 'pass');
+    const historical = structuredClone(success);
+    historical.probe.session_kind = 'fresh_no_persistence';
+    historical.probe.command_contract = ['claude', '-p', '--output-format', 'stream-json', '--no-session-persistence', '<probe>'];
+    historical.evidence.command_argv_redacted = historical.probe.command_contract;
+    historical.probe_result.execution = evidence.probe_result.execution;
+    historical.probe.auth_state = 'post_init_nonzero';
+    historical.evidence_id = computeEvidenceId(historical);
+    validateRuntimeEvidence(historical);
     assert.equal(evidence.observations.catalog.identity_conformance, 'unverified');
 
-    for (const forgedAuthState of ['available', 'blocked']) {
+    for (const forgedAuthState of ['available', 'post_init_nonzero']) {
       const forged = structuredClone(evidence);
       forged.probe.auth_state = forgedAuthState;
       forged.evidence_id = computeEvidenceId(forged);
@@ -1076,7 +1236,7 @@ test('Claude name-only evidence cannot self-promote to canonical identity proof'
         status: 0,
         stdout: `${JSON.stringify({
           type: 'system', subtype: 'init', skills: EXPECTED_CODEX, claude_code_version: '2.1.250',
-        })}\n`,
+        })}\n${JSON.stringify(localResult)}\n`,
         stderr: '',
       }),
     });
@@ -1406,5 +1566,117 @@ test('record rejects self-hashed deployment metadata that is not the observed bi
     );
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Cursor enumerates the native menu without promoting authentication or identity', () => {
+  const home = fixtureHome();
+  try {
+    const expected = collectRuntimeBinding({ home, adapter: 'cursor' }).expected_names;
+    const names = [...expected, expected[0], 'X MCP guide'];
+    const evidence = probeRuntime({
+      home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+      runner: (command, args, options) => {
+        assert.equal(command, 'python3');
+        assert.equal(options.shell, false);
+        assert.deepEqual(args.slice(-3), [realpathSync(join(runtimeBinRoot, 'cursor-agent')), '--mode', 'ask']);
+        return { status: 0, stdout: JSON.stringify({ count: names.length + 1, names, rejected: ['invalid-header'] }) };
+      },
+    });
+    assert.equal(evidence.probe.auth_state, 'unverified');
+    const other = structuredClone(evidence);
+    other.probe.cwd = join(home, 'another-workspace');
+    other.evidence_id = computeEvidenceId(other);
+    assert.throws(() => recordRuntimeEvidence({ home, evidence: other, confirmation: other.evidence_id }),
+      /deployment or policy changed/u);
+    assert.equal(evidence.observations.catalog.policy_conformance, 'pass');
+    assert.equal(evidence.observations.catalog.identity_conformance, 'unverified');
+    assert.equal(evidence.observations.catalog.observed_count, expected.length + 1);
+    assert.equal(evidence.effective_predicates.runtime_qualified, false);
+    assert.deepEqual(evidence.evidence.menu, { rows: names.length + 1, rejected: ['invalid-header'] });
+    for (const change of [
+      (e) => { e.probe.session_kind = 'native_status_only'; },
+      (e) => { e.probe.auth_state = 'available'; },
+      (e) => { e.evidence.menu.rows = 1; },
+      (e) => { e.evidence.source_kind = 'native_status'; },
+      (e) => { e.probe_result.execution = { outcome: 'exit_nonzero', exit_code: 1, signal: null, failure_class: 'unknown' }; },
+    ]) {
+      const copy = structuredClone(evidence);
+      change(copy);
+      copy.evidence_id = computeEvidenceId(copy);
+      assert.throws(() => validateRuntimeEvidence(copy));
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('Cursor blocks partial menus and distinguishes missing skills from transport failures', () => {
+  const home = fixtureHome();
+  try {
+    const probe = (value, status = 0) => probeRuntime({
+      home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+      runner: () => ({ status, stdout: JSON.stringify(value) }),
+    });
+    const menu = { count: 2, names: ['pc-prodcraft'], rejected: ['langcraft'] };
+    for (const value of [{ isAuthenticated: true }, { ...menu, count: 3 }, { ...menu, names: ['../x'] }]) {
+      const failed = probe(value);
+      assert.equal(failed.observations.catalog.result, 'blocked');
+      assert.equal(failed.observations.catalog.observed_count, 0);
+    }
+    assert.equal(probe(menu, 124).probe_result.execution.failure_class, 'timeout');
+    const observed = probe(menu);
+    assert.equal(observed.observations.catalog.probe_outcome, 'pass');
+    assert.equal(observed.observations.catalog.result, 'fail');
+    assert.ok(observed.observations.catalog.missing_expected.includes('langcraft'));
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+// Exercise the real PTY reader. Only the external cursor-agent is a fixture.
+test('Cursor menu requires the exact slash command and a complete sequence of selected rows', () => {
+  const home = fixtureHome();
+  const bin = mkdtempSync(join(tmpdir(), 'cursor-menu-'));
+  try {
+    const path = join(bin, 'cursor-agent');
+    const run = (mode) => {
+      writeFileSync(path, `#!/usr/bin/env python3
+import os, sys, tty
+assert sys.argv[1:] == ['--mode', 'ask']
+tty.setraw(0)
+def emit(text):
+    print(text, flush=True)
+if '${mode}' == 'login':
+    emit('Press any key to log in...')
+    import select
+    if not select.select([0], [], [], 1)[0]:
+        sys.exit(2)
+    sys.exit(3)
+emit('Ask (shift+tab to cycle)')
+assert sys.stdin.buffer.read(7) == b'/skills'
+emit('${mode}' == 'trust' and 'Trust this project? → /skills Open skills menu' or '→ /skills Open skills menu')
+assert os.read(0, 1) == b'\\r'
+items = ['sample (user)', 'bad (plugin)', 'sample (user)']
+emit('Skills (3 skills)\\n→ + Create new skill\\n' + '\\n'.join(items) + '\\nEsc to close')
+for i, item in enumerate(items):
+    assert sys.stdin.buffer.read(3) == b'\\x1b[B'
+    if '${mode}' == 'skipped' and i == 1:
+        item = 'other (user)'
+    emit('→ ' + item + (' • Error parsing skill' if i == 1 else '') + '\\nEsc to close')
+assert sys.stdin.buffer.read(2) == b'\\x1b\\x04'
+`, { mode: 0o700 });
+      return probeRuntime({
+        home, adapter: 'cursor', versionResolver: () => '2026.12.14-b001b4d',
+        executableResolver: () => resolveRuntimeExecutable('cursor-agent', { env: { PATH: bin } }),
+      });
+    };
+    const ok = run('ok');
+    assert.deepEqual(ok.observations.catalog.observed_names, ['sample']);
+    assert.deepEqual(ok.evidence.menu, { rows: 3, rejected: ['bad'] });
+    assert.equal(run('login').probe_result.decoding.error_code, 'menu_login_required');
+    assert.equal(run('trust').probe_result.decoding.error_code, 'menu_confirmation_required');
+    for (const mode of ['trust', 'skipped']) {
+      assert.equal(run(mode).observations.catalog.probe_outcome, 'blocked');
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
   }
 });

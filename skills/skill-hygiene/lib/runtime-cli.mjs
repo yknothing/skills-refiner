@@ -2,14 +2,14 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { probeRuntime } from './runtime-adapters.mjs';
+import { discoverRuntime, probeRuntime } from './runtime-adapters.mjs';
 import { MacosAdapterError } from './cleanup-macos.mjs';
 import {
   DEFAULT_RUNTIME_POLICY, RuntimeEvidenceError, recordRuntimeEvidence, runtimeStatus,
 } from './runtime-evidence.mjs';
 import {
   applyRuntimeProfilePlan, compileRuntimeProfilePlan, recoverRuntimeProfile, RuntimeProfileError,
-  statusRuntimeProfile, undoRuntimeProfile, validateRuntimeProfilePlan,
+  hostLooposRetirement, statusRuntimeProfile, undoRuntimeProfile, validateRuntimeProfilePlan,
 } from './runtime-profile.mjs';
 
 class InvocationError extends Error {
@@ -55,6 +55,9 @@ function freshRuntimeStatus(home, policyPath) {
 }
 
 export function exitCodeForRuntimeResult(value) {
+  if (value?.schema_version === 'skills-refiner.native-catalog.v1') {
+    return value.outcome === 'unsupported' ? 3 : 10;
+  }
   if (['skills-refiner.runtime-evidence.v1', 'skills-refiner.runtime-evidence.v2']
     .includes(value?.schema_version)) {
     if (value.observations?.catalog?.probe_outcome === 'unsupported') return 3;
@@ -94,12 +97,23 @@ function execute(argv) {
   if (argv[0] !== 'runtime') invalid();
   const command = argv[1];
   const home = resolve(process.env.HOME ?? invalid('HOME is required'));
+  function policyFor(options) {
+    if (options['--policy']) return resolve(options['--policy']);
+    const retirement = hostLooposRetirement(home);
+    return retirement?.confirmed ? retirement.path : DEFAULT_RUNTIME_POLICY;
+  }
+  if (command === 'discover') {
+    const options = parseOptions(argv.slice(2), new Set(['--adapter', '--output', '--json']));
+    const catalog = discoverRuntime({ adapter: required(options, '--adapter') });
+    if (options['--output']) writeExclusiveJson(options['--output'], catalog);
+    return catalog;
+  }
   if (command === 'probe') {
     const options = parseOptions(argv.slice(2), new Set(['--adapter', '--policy', '--context-events', '--output', '--json']));
     const evidence = probeRuntime({
       home,
       adapter: required(options, '--adapter'),
-      policyPath: options['--policy'] ? resolve(options['--policy']) : DEFAULT_RUNTIME_POLICY,
+      policyPath: policyFor(options),
       contextEventsPath: options['--context-events'] ? resolve(options['--context-events']) : null,
     });
     if (options['--output']) writeExclusiveJson(options['--output'], evidence);
@@ -113,12 +127,12 @@ function execute(argv) {
       home,
       evidence,
       confirmation: required(options, '--confirm'),
-      policyPath: options['--policy'] ? resolve(options['--policy']) : DEFAULT_RUNTIME_POLICY,
+      policyPath: policyFor(options),
     });
   }
   if (command === 'status') {
     const options = parseOptions(argv.slice(2), new Set(['--fresh', '--policy', '--json']));
-    const policyPath = options['--policy'] ? resolve(options['--policy']) : DEFAULT_RUNTIME_POLICY;
+    const policyPath = policyFor(options);
     return options['--fresh'] ? freshRuntimeStatus(home, policyPath) : runtimeStatus({ home, policyPath });
   }
   if (command === 'profile') {
@@ -127,7 +141,7 @@ function execute(argv) {
       const options = parseOptions(argv.slice(3), new Set(['--policy', '--output', '--json']));
       const plan = compileRuntimeProfilePlan({
         home,
-        policyPath: options['--policy'] ? resolve(options['--policy']) : DEFAULT_RUNTIME_POLICY,
+        policyPath: policyFor(options),
       });
       if (options['--output']) writeExclusiveJson(options['--output'], plan);
       return plan;
@@ -142,7 +156,7 @@ function execute(argv) {
     }
     if (action === 'status') {
       const options = parseOptions(argv.slice(3), new Set(['--policy', '--json']));
-      return statusRuntimeProfile({ home, policyPath: options['--policy'] ? resolve(options['--policy']) : DEFAULT_RUNTIME_POLICY });
+      return statusRuntimeProfile({ home, policyPath: policyFor(options) });
     }
     if (action === 'undo' || action === 'recover') {
       const id = argv[3];

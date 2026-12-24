@@ -28,6 +28,7 @@ detect_home_dir() {
 
 STALE_DAYS=180
 JSON_ONLY=false
+NESTED_PROJECTIONS_ONLY=false
 NO_WRITE=false
 SKIP_PROVENANCE_TREE=false
 MAX_DESCRIPTION_LENGTH=1024
@@ -68,6 +69,7 @@ show_help() {
     echo ""
     echo "Options:"
     echo "  --stale-days N   Override stale threshold (default: 180 days)"
+    echo "  --nested-projections-only  Limit JSON review to named nested consumer roots"
     echo "  --json           Output JSON to stdout only (no report file)"
     echo "  --no-write       Do not write ~/.agents/skills-report/scan-*.json"
     echo "  --skip-provenance-tree  Skip git write-tree provenance (faster inventory)"
@@ -85,6 +87,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --json) JSON_ONLY=true; shift ;;
+        --nested-projections-only) NESTED_PROJECTIONS_ONLY=true; JSON_ONLY=true; shift ;;
         --no-write) NO_WRITE=true; shift ;;
         --skip-provenance-tree) SKIP_PROVENANCE_TREE=true; shift ;;
         --help|-h) show_help; exit 0 ;;
@@ -104,6 +107,12 @@ REPORT_JSON="$REPORT_DIR/scan-$TIMESTAMP.json"
 # not arbitrary workspace/project directories.
 AGENT_DIRS=()
 while IFS= read -r _skill_dir; do
+    if $NESTED_PROJECTIONS_ONLY; then
+        case "$_skill_dir" in
+            .pi/agent/skills|.config/agents/skills|.config/devin/skills|.config/github-copilot/skills|.config/opencode/skills|.gemini/antigravity/skills|.gemini/antigravity-ide/skills) ;;
+            *) continue ;;
+        esac
+    fi
     AGENT_DIRS+=("$HOME_DIR/$_skill_dir")
 done < <(sr_agent_skill_dirs "$HOME_DIR")
 
@@ -1939,6 +1948,9 @@ main() {
         )
     ')
 
+    if $NESTED_PROJECTIONS_ONLY; then
+        all_data=$(printf '%s\n' "$all_data" | jq '.metadata.scope = "nested-projections-only"') || return 1
+    fi
     local collection_index_blocker_count
     collection_index_blocker_count=$(echo "$all_data" | jq '.collection_index_blockers | length')
 

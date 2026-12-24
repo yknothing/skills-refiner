@@ -5,7 +5,8 @@ set -o pipefail
 
 SCRIPT_PARENT="${BASH_SOURCE[0]%/*}"
 [ "$SCRIPT_PARENT" = "${BASH_SOURCE[0]}" ] && SCRIPT_PARENT=.
-SCRIPT_DIR="$(cd "$SCRIPT_PARENT" && pwd)"
+# Node resolves its entry module physically, including symlinked skill roots.
+SCRIPT_DIR="$(cd "$SCRIPT_PARENT" && pwd -P)" || exit 2
 LIB_DIR="$(cd "$SCRIPT_DIR/../lib" && pwd)"
 
 JSON_REQUESTED=false
@@ -31,8 +32,15 @@ print_help() {
 
 用法:
   skill-panorama [--agents claude,cursor,codex] [--yes] [--json]
+                 [--governance] [--baseline FILE] [--magpie-library FILE] [--supplement FILE]
                  [--stdout-only] [--share] [--copy-cwd] [--help]
 
+  skill-panorama --compare-local BEFORE.json AFTER.json [--html]
+  skill-panorama --history-local [--evidence-dir DIR] [--html]
+
+历史核对依赖同级 skill-hygiene。只读已保存记录，不运行探针或修改配置。
+
+离线比较同一台机器、同一路径范围的两份私有报告。仅写标准输出，默认 JSON。
 详见: skills/skills-panorama/SKILL.md
 EOF
 }

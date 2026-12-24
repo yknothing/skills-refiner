@@ -13,7 +13,7 @@ import { collectionSpec } from '../lib/collection-specs.mjs';
 import { buildManagedPlan } from '../lib/managed-collection-contract.mjs';
 import {
   applyRuntimeProfilePlan, compileRuntimeProfilePlan, recoverRuntimeProfile, statusRuntimeProfile,
-  undoRuntimeProfile,
+  undoRuntimeProfile, readRuntimeProfileReceipt,
 } from '../lib/runtime-profile.mjs';
 
 const MEMBERS = {
@@ -25,7 +25,7 @@ const MEMBERS = {
     'bs-prdefine', 'bs-insight-product', 'bs-prospect-customer', 'bs-ui-master',
     'bs-prose-master', 'bs-sw-master', 'bs-reflect-loop', 'bs-skill-auditor',
     'bs-skill-forge', 'bs-social-card', 'bs-visual-article', 'bs-ppt-master',
-    'bs-uml-master',
+    'bs-uml-master', 'bs-goal-loop',
   ],
   loopos: [
     'loopos', 'loopos-accept', 'loopos-benchmark', 'loopos-compile', 'loopos-doctor',
@@ -330,6 +330,27 @@ test('profile plan derives gateway/member exposure without mutating Cursor', () 
   } finally { cleanup(value); }
 });
 
+test('profile status reports unindexed collection entries without allowing a plan', () => {
+  const value = fixture();
+  try {
+    const { home } = value;
+    mkdirSync(join(home, '.agents', 'skills', 'better-skills', 'bs-unindexed'));
+    assert.throws(() => plan(home), { code: 'collection_root_drift' });
+    const status = statusRuntimeProfile({ home });
+    assert.equal(status.schema_version, 'skills-refiner.runtime-profile.status.v1');
+    assert.equal(status.status, 'BLOCKED');
+    assert.equal(status.runtime_status, 'UNVERIFIED');
+    assert.deepEqual(status.issues, ['collection_root_drift']);
+    assert.match(status.diagnostic, /better-skills: unindexed collection entry bs-unindexed/u);
+    const result = spawnSync(process.execPath, [
+      join(import.meta.dirname, '../lib/runtime-cli.mjs'), 'runtime', 'profile', 'status', '--json',
+    ], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
+    assert.equal(result.status, 10, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), status);
+    assert.equal(readFileSync(join(home, '.codex', 'config.toml'), 'utf8'), value.config);
+  } finally { cleanup(value); }
+});
+
 test('operation artifacts without an active profile are reported as orphaned control', () => {
   const value = fixture();
   try {
@@ -350,18 +371,29 @@ test('apply is confirmation-bound, preserves user config bytes, and undo restore
     assert.throws(() => applyRuntimeProfilePlan(compiled, `sha256:${'0'.repeat(64)}`, { candidateValidator }), /confirmation/);
     const applied = applyRuntimeProfilePlan(compiled, compiled.plan_hash, { candidateValidator });
     assert.equal(applied.status, 'DEPLOYMENT_READY');
+    const receipt = readRuntimeProfileReceipt(value.home, applied.operation_id);
+    assert.equal(receipt.active.plan_hash, compiled.plan_hash);
+    assert.equal(receipt.operation.state, 'COMMITTED');
+    const audit = join(applied.recovery_root, 'active.after.json');
+    const saved = readFileSync(audit);
+    writeFileSync(audit, Buffer.concat([saved, Buffer.from(' ')]));
+    assert.throws(() => readRuntimeProfileReceipt(value.home, applied.operation_id), { code: 'invalid_active_record' });
+    writeFileSync(audit, saved);
     const configured = readFileSync(join(value.home, '.codex', 'config.toml'), 'utf8');
     assert.ok(configured.startsWith(value.config));
     assert.match(configured, /pc-intake\/SKILL\.md/u);
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-prdefine')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-prdefine'));
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-uml-master')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-uml-master'));
+    assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'bs-goal-loop')), join(value.home, '.agents', 'skills', 'better-skills', 'bs-goal-loop'));
     assert.equal(statusRuntimeProfile({ home: value.home }).status, 'DEPLOYMENT_READY');
     assert.deepEqual(readFileSync(join(value.home, '.cursor', 'skills', 'keep', 'SKILL.md')), value.cursorSentinel);
     const undone = undoRuntimeProfile({ home: value.home, operationId: applied.operation_id, confirmation: applied.operation_id });
     assert.equal(undone.status, 'RESTORED_PRESTATE');
+    assert.equal(readRuntimeProfileReceipt(value.home, applied.operation_id).active, null);
     assert.equal(readFileSync(join(value.home, '.codex', 'config.toml'), 'utf8'), value.config);
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-prdefine')));
     assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-uml-master')));
+    assert.throws(() => realpathSync(join(value.home, '.claude', 'skills', 'bs-goal-loop')));
     assert.equal(realpathSync(join(value.home, '.claude', 'skills', 'loopos')), join(value.home, '.agents', 'skills', 'loopos', 'loopos'));
   } finally { cleanup(value); }
 });

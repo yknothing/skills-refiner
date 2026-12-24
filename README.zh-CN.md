@@ -299,10 +299,34 @@ active identity。
 
 ### 运行时暴露面与证据
 
+修复或升级前，先运行只读对照。
+
+```bash
+skills-refiner collection changes COLLECTION --source /absolute/path/to/repo --json
+```
+
+适用于声明式集合。独立的 ProdCraft 控制器仍沿用原流程。工具先核对活动计划和归档，
+再按打包后的相对路径比较登记文件、实际安装、源码 HEAD 和工作副本。摘要覆盖包内文件内容与可执行位，
+排除控制器生成的索引和定位文件。包内一致不代表整个仓库干净，也不表示已发布。
+
+- `reconcile_base` 说明登记版本不在当前 HEAD 历史中。另开基于登记版本的工作树，仅合入缺失增量。
+- `preserve_installed` 表示安装侧有独有改动或冲突。先保留这些内容，避免直接修复。
+- `review_draft` 在确认共享资源、引用和项目测试后单独提交。复查安装差异是否均为 `captured`。
+- `local_candidate` 仍需经批准后推送并核实来源。禁止手改索引或伪造跟踪引用。
+- `review_drift` 与 `review_upgrade` 需分别审核部署差异与升级计划。只有明确获批才使用原控制器的
+  可恢复隔离、升级与回滚。生效后仍需复查宿主。对照命令不修改来源、安装或登记状态。
+
+升级 Better Skills 前，先看 `route_preflight` 中的同名入口。
+遇到阻塞时，先[演练切换并核对恢复步骤](skills/skill-hygiene/references/collection-operations.md#rehearse-a-route-change)，
+再决定是否用 `--route-manifest` 生成联合计划。合并源码不会执行安装计划。
+
+离线对照和本地使用证据见 [Skills Panorama](skills/skills-panorama/SKILL.md)
+与 [Skill Debug](skills/skill-debug/SKILL.md)。快照和报告应私下保存。
+
 物理 collection 解决来源与升级组织问题，但仅靠目录嵌套不会降低 Agent catalog
-或 context 成本。默认 runtime profile 向 Codex 与 Claude 暴露 13 个批准的 Better
-Skills 成员，以及 `pc-prodcraft`、`loopos`、`langcraft` 三个 gateway。Cursor 在
-缺少可信原生 catalog/profile probe 前保持 observe-only。Profile 不会覆盖同名的
+或 context 成本。默认 runtime profile 向 Codex 与 Claude 暴露已绑定索引中的 Better Skills
+成员（可发布配置为 14 或 15 项，兼容旧安装的 13 项配置），以及 `pc-prodcraft`、`loopos`、`langcraft` 三个 gateway。退役策略可移除入口。
+Cursor 读取原生菜单后仍保持只观察。Profile 不会覆盖同名的
 user-owned 条目。
 
 使用私有目录，先审核精确 plan，再确认其 hash：
@@ -338,9 +362,23 @@ catalog-only 提升为 runtime qualification。因此，`runtime record` 在成�
 新 probe 生成 `skills-refiner.runtime-evidence.v2`，以有界的
 `probe_result.execution` 与 `probe_result.decoding` 分别记录执行和解码事实。这样，
 Codex 非零退出不会再被简化成下游 JSON parse error；即使输出可解析，非零 Codex
-退出仍保持 blocked。Claude 继续允许把完整、可解析的 `system.init` 用作 catalog
-证据，即使进程随后非零退出；v2 将其称为 `post_init_nonzero`，不会猜测退出一定由
-认证导致。runtime evidence 不会复制 probe raw stream 或 native exception message；
+退出仍保持 blocked。Claude 历史数据保留初始化后非零退出时的完整目录。新会话
+`native_skills_command` 调用原生 `/skills`，关闭会话持久化。要求正常退出、唯一的初始化记录和
+唯一的成功结果，且模型轮次、API 耗时、token 用量和费用均为零。不回退到模型提问。
+登录状态仍未验证。Cursor 遇到登录或授权提示直接停止，超时、遍历不完整和解析失败均不能证明相应技能已发现。
+
+从目标工作目录运行独立查询，输出到私有目录。
+
+```bash
+skills-refiner runtime discover --adapter claude --output "$SESSION_DIR/claude-catalog.json" --json
+```
+
+支持 `codex`、`claude`、`cursor`。结果不绑定版本，发现成功也退出 10。查看 `outcome` 与
+`probe_result`。不能将它登记为部署凭据。原有 probe 仍在启动进程前校验控制器。
+命令沿用宿主 CLI 的启动设置和已有钩子，请确认 PATH 命中预期版本。
+三个宿主均需在原工作目录登记和检查，切换目录后已有观测会显示 STALE。
+
+runtime evidence 不会复制 probe raw stream 或 native exception message；
 probe 诊断只保留 allowlist 分类与流摘要，非预期 CLI failure 使用固定 diagnostic；为了绑定 executable、configuration、discovery 与 catalog
 identity，evidence 必须保留有界的结构化路径，share 输出再负责脱敏。adapter version
 discovery 只接受成功 `--version` 进程的有界 stdout，绝不回退到 stderr。历史 v1
