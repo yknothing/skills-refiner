@@ -127,6 +127,11 @@ class Usage(unittest.TestCase):
         rows = self.run_cli("droid")["events"]
         self.assertEqual([r["kind"] for r in rows], ["invoked"] * 2 + ["requested"] * 3 + ["failed"])
         self.assertTrue(all(r["digest"] for r in rows[:2]))
+        self.assertEqual(rows[0]["activation"], dict(
+            body_sha256=hashlib.sha256(b"PRIVATE").hexdigest(),
+            path_sha256=hashlib.sha256(b"/skills/demo/SKILL.md").hexdigest()))
+        self.assertNotEqual(rows[0]["activation"], rows[1]["activation"])
+        self.assertTrue(all("activation" not in r for r in rows[2:]))
         message("user", result)
         (directory / "main.jsonl").write_text("\n".join(map(json.dumps, [
             dict(type="session_start", cwd=str(self.cwd), id="main"), *records])))

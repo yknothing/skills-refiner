@@ -51,6 +51,9 @@ oversized or inconsistent. A missing observation says nothing about frequency.
 - Factory Droid requires a main session with the matching ID and directory,
   an ordered Skill request and result, and a closed activation with a matching
   skill name and file or built-in locator. No file from that locator is opened.
+  Only SHA-256 of the reported path and trimmed returned instructions leave
+  the reader alongside the envelope digest. They can support an offline
+  comparison to a registered member, not prove the complete package version.
 - Cursor pairs native Read blocks inside one workspace chat database. Codex
   defaults to a successful single parsed read from the same working directory.
   With explicit --match-skill NAME (up to 16 names), a successful multi-command

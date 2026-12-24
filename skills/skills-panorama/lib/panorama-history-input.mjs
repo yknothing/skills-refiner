@@ -2,6 +2,7 @@
 // Saved paths inside reports are data, never additional input locations.
 import { lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { memberLookup } from './panorama-adoption.mjs';
 import { readBounded } from './panorama-governance.mjs';
 import { parseReport } from './panorama-compare.mjs';
 import { readRuntimeProfileReceipt } from '../../skill-hygiene/lib/runtime-profile.mjs';
@@ -25,7 +26,7 @@ function list(dir, optional = false) {
   }
 }
 
-function readRelease(home, dir, collection, id, read, receipts) {
+function readRelease(home, dir, collection, id, read, receipts, plans) {
   const plan = parseReport(read(join(dir, 'plan.json')));
   const operation = parseReport(read(join(dir, 'operation.json')));
   if (collection === 'prodcraft') {
@@ -38,6 +39,7 @@ function readRelease(home, dir, collection, id, read, receipts) {
   check(plan.home === home && plan.collection_id === collection && operation.collection_id === collection
     && operation.operation_id === id && operation.plan_hash === plan.plan_hash
     && id === `${collection}-${plan.plan_hash.slice(7, 19)}`, 'collection_operation_mismatch');
+  plans.set(id, plan);
   if (plan.predecessor?.active_record?.activated_at) receipts.push(plan.predecessor.active_record);
   return {
     activatedAt: null, collection, operation: id, planHash: plan.plan_hash, revision: plan.source.revision,
@@ -154,9 +156,16 @@ function workspaceUsage(data, source, invocations, bodies, coverage) {
         || (host === 'codex' && kind === 'matched_read'))
       && (digest === null ? call && (host === 'claude' || kind !== 'invoked')
         : typeof digest === 'string' && /^[a-f0-9]{64}$/u.test(digest)), 'invalid_usage_event');
+    const proof = row.activation;
+    const validHash = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+    check(proof === undefined || (host === 'droid' && kind === 'invoked'
+      && validHash(proof?.path_sha256) && validHash(proof?.body_sha256)
+      && new Date(at).toISOString() === at && new Date(completed).toISOString() === completed),
+    'invalid_activation');
     seen.add(id);
     if (call) {
-      invocations.push({ host, name, cwd, at, completed, source, id: `sha256:${id}`, usage: kind, digest });
+      const activation = proof && { path_sha256: proof.path_sha256, body_sha256: proof.body_sha256 };
+      invocations.push({ host, name, cwd, at, completed, source, id: `sha256:${id}`, usage: kind, digest, activation });
     } else {
       bodies.push({ host, name, cwd, at, source, id, digest, method: kind, body: 'observed', usage: 'unverified' });
     }
@@ -193,6 +202,8 @@ function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, 
         && data.source_matches_install === (data.package_digest === data.installed_digest)
         && ['aligned', 'reconcile_base', 'preserve_installed', 'review_draft', 'local_candidate',
           'review_drift', 'review_upgrade'].includes(data.next)
+        && (data.source_edit_count === undefined || (Number.isSafeInteger(data.source_edit_count)
+          && data.source_edit_count >= 0 && data.source_edit_count <= 512))
         && typeof data.package_dirty === 'boolean' && typeof data.remote_tracked === 'boolean'
         && ['FILESYSTEM_READY', 'DRIFTED'].includes(data.controller_status) && data.mutation_occurred === false
         && Array.isArray(data.rows) && data.rows.every((r) => typeof r.path === 'string' &&
@@ -200,7 +211,7 @@ function readArchive(dir, read, addProbe, archives, coverage, releases, bodies, 
       'invalid_change_review');
       changes.push({ source: hash, collection: release.collection, revision: release.revision,
         head: data.head, tracked: data.remote_tracked, dirty: data.package_dirty, state: data.controller_status,
-        next: data.next, installed: data.installed_digest, draft: data.package_digest,
+        sourceEditCount: data.source_edit_count, next: data.next, installed: data.installed_digest, draft: data.package_digest,
         rows: data.rows.map(({ path, kind }) => ({ path, kind })) });
     } else if (name === 'workspace-usage.json') {
       workspaceUsage(data, hash, invocations, bodies, coverage);
@@ -277,6 +288,7 @@ export function readHistoryInputs(home, directories = []) {
     check(profiles.length < 256, 'profile_count_limit');
     profiles.push(receipt);
   }
+  const plans = new Map();
   const releases = new Map();
   const receipts = [];
   for (const collection of COLLECTION_IDS) {
@@ -285,7 +297,7 @@ export function readHistoryInputs(home, directories = []) {
       if (!id.startsWith(collection + '-') || !/^[a-f0-9]{12}$/u.test(id.slice(collection.length + 1))) continue;
       const dir = join(root, id);
       list(dir);
-      releases.set(id, readRelease(home, dir, collection, id, read, receipts));
+      releases.set(id, readRelease(home, dir, collection, id, read, receipts, plans));
     }
     const parent = join(root, '..');
     if (list(parent, true).includes('active.json')) {
@@ -324,5 +336,5 @@ export function readHistoryInputs(home, directories = []) {
   const invocations = [];
   const changes = [];
   for (const dir of new Set(directories)) readArchive(dir, read, addProbe, archives, coverage, releases, bodies, invocations, changes);
-  return { profiles, releases, evidence: [...byId.values()], archives, coverage, bodies, invocations, changes };
+  return { lookup: memberLookup(home, plans, read), profiles, releases, evidence: [...byId.values()], archives, coverage, bodies, invocations, changes };
 }

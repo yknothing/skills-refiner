@@ -71,6 +71,7 @@ function reviewCard(review) {
     worktree_only: '工作副本覆盖提交', captured: '已含安装端修改' };
   return `<details class="evidence"><summary>${html(review.collection)} · ${html(review.head.slice(0, 12))} · ${action}</summary>
     ${facts([['控制器状态', review.state], ['登记版本', review.revision], ['源码 HEAD', review.head],
+      ['源码范围改动路径数', review.sourceEditCount ?? '未核对'],
       ['包内有未提交修改', review.dirty ? '是' : '否'], ['本地有远端跟踪引用包含 HEAD', review.tracked ? '是' : '否'],
       ['包文件与安装一致', review.draft === review.installed ? '是' : '否'],
       ['工作副本摘要', review.draft], ['安装文件摘要', review.installed], ['来源摘要', review.source]])}
@@ -78,13 +79,24 @@ function reviewCard(review) {
     <p>仅对照包文件，不替代来源登记、控制器生效或宿主验证。</p></details>`;
 }
 
+const associations = {
+  body_match: '窗口、路径与正文一致', missing_identity: '缺少入口或正文摘要',
+  not_successful: '没有成功回执', no_member: '无可关联的登记成员', outside_window: '不在可核对的生效窗口内',
+  other_path: '入口与登记路径不同', ambiguous: '存在多个候选版本',
+  different_body: '返回正文与登记版本不同', artifact_unverified: '未能校验归档成员',
+};
+
 function usageCard(call) {
+  const a = call.adoption ?? { status: 'missing_identity' };
   const status = { invoked: '工具返回成功', failed: '工具返回失败', requested: '只有调用请求' }[call.usage];
   return {
-    host: call.host, title: `${call.host} · ${call.name}`, sub: timestamp(call.at),
+    host: call.host, title: `${call.host} · ${call.name}`, sub: a.revision ? timestamp(call.at) + ' · ' + a.revision.slice(0, 12) : timestamp(call.at),
     status, tags: ['usage'], review: call.usage !== 'invoked', search: JSON.stringify(call),
     body: `<p class="notice">只核对归档中同一会话、工作目录和调用编号的 Skill 工具事件。工具成功不证明正文版本、指令遵循或任务完成。</p>
-      ${facts([['调用状态', status], ['工作目录', call.cwd], ['请求时间', timestamp(call.at)],
+      ${facts([['调用状态', status], ['版本关联', associations[a.status]],
+        ...(a.revision ? [['窗口内版本', a.revision], ['生效操作', a.operation],
+          ['其他版本相同正文', a.shared ? '已发现，无法仅凭正文区分' : '未观察到']] : []),
+        ['工作目录', call.cwd], ['请求时间', timestamp(call.at)],
         ['返回时间', timestamp(call.completed)], ['返回内容摘要', call.digest ?? '未记录'], ['调用摘要', call.id], ['文件摘要', call.source]])}`,
   };
 }
@@ -144,11 +156,13 @@ export function renderHistoryHtml(history) {
   const cards = [...native.map(archiveCard), ...hosts, ...history.invocations.map(usageCard), ...history.bodies.map(bodyCard), ...other.map(archiveCard)];
   const attempts = ops.flatMap((o) => o.hosts.flatMap((h) => h.attempts));
   const agents = [...new Set(cards.map((r) => r.host))].sort();
+  const matches = history.invocations.filter((c) => c.adoption?.status === 'body_match');
   const stats = [
     [ops.filter((o) => o.activation).length, '生效配置'], [history.versions.length, '集合计划 · 含回退'],
     [attempts.length, '窗口内探针'], [attempts.filter((r) => r.status === 'blocked').length, '受阻记录'],
     [history.archives.length, '独立查询与目录'], [history.bodies.length, '正文核对记录'],
-    [history.invocations.length || '待证', '任务调用记录'],
+    [history.invocations.length || '待证', '任务调用记录'], [matches.length, '窗口内入口与正文匹配'],
+    [matches.filter((c) => c.adoption.shared).length, '其中多版本共用正文'],
   ];
   return fillTemplate({
     TITLE: '技能全景 · 发布与发现', HEADING: '发布与发现', SUBTITLE: '核对版本计划、生效回执与各 Agent 的历史目录。',
@@ -160,7 +174,14 @@ export function renderHistoryHtml(history) {
       ${facts([['操作号', v.operation], ['生效回执', timestamp(v.activatedAt)], ['提交时间', timestamp(v.committedAt)],
         ['来源修订', v.revision], ['计划摘要', v.planHash], ['成员', names(v.members)]])}</details>`).join('')
       + `<pre>${html(JSON.stringify(history.unassigned, null, 2))}</pre>`,
-    STEPS: (history.changes.length ? '<h2>本地修改与登记版本</h2>' + history.changes.map(reviewCard).join('') : '')
+    STEPS: (matches.length ? '<h2>调用与版本关联</h2><p>按调用发生时的生效窗口核对入口与正文。匹配不证明整个包的版本，也不区分受控调用与自然采用。未记录不表示未使用。</p>'
+      + history.versions.toReversed().filter((v) => v.activatedAt && v.state === 'COMMITTED'
+        && (matches.some((c) => c.adoption.collection === v.collection))).map((v) => {
+        const events = matches.filter((c) => c.adoption.operation === v.operation);
+        return '<p><strong>' + html(v.collection + ' · ' + v.revision.slice(0, 12)) + '</strong> · '
+          + (events.length ? events.length + ' 次匹配 · ' + html(names([...new Set(events.map((c) => c.host + ' / ' + c.name))])) : '未见匹配') + '</p>';
+      }).join('') : '')
+      + (history.changes.length ? '<h2>本地修改与登记版本</h2>' + history.changes.map(reviewCard).join('') : '')
       + (history.coverage.some((r) => r.status)
       ? `<section class="steps">${history.coverage.filter((r) => r.status).map((r) =>
         `<div class="stat"><h2>${html(r.host)}</h2><p>${html(r.note)}</p></div>`).join('')}</section>` : ''),

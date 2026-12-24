@@ -1,4 +1,5 @@
 // A historical association is not a current status or permission to change a deployment.
+import { adoption } from './panorama-adoption.mjs';
 import { join } from 'node:path';
 import { runtimeDeploymentDigest } from '../../skill-hygiene/lib/runtime-profile.mjs';
 
@@ -106,7 +107,7 @@ function attempt(plan, e, releases, prior) {
 
 // Inputs have already passed controller validation. Windows end even at an
 // uncommitted successor: conservatively stop attributing subsequent evidence.
-export function buildHistory({ profiles, releases, evidence, archives = [], coverage = [], bodies = [], invocations = [], changes = [] }) {
+export function buildHistory({ profiles, releases, evidence, lookup, archives = [], coverage = [], bodies = [], invocations = [], changes = [] }) {
   const orderedProfiles = [...profiles].sort((a, b) => a.plan.generated_at.localeCompare(b.plan.generated_at));
   const probes = evidence.filter((e) => e.schema_version.endsWith('.v2')).sort(ordered);
   const used = new Set();
@@ -152,11 +153,13 @@ export function buildHistory({ profiles, releases, evidence, archives = [], cove
     const old = calls.get(item.id);
     if (old && (item.name !== old.name || item.at !== old.at || old.host !== item.host || old.cwd !== item.cwd
         || (old.usage !== 'requested' && item.usage !== 'requested' && old.usage !== item.usage)
+        || (old.activation && item.activation && (old.activation.body_sha256 !== item.activation.body_sha256
+          || old.activation.path_sha256 !== item.activation.path_sha256))
         || (old.digest && item.digest && old.digest !== item.digest)
         || (old.completed && item.completed && (old.completed !== item.completed || old.usage !== item.usage)))) {
       throw new Error('contradictory_skill_events');
     }
-    if (!old || old.usage === 'requested' || item.completed) calls.set(item.id, item);
+    if (!old || old.usage === 'requested' || (item.completed && !old.activation)) calls.set(item.id, item);
   }
   const uniqueBodies = new Map();
   for (const body of bodies) {
@@ -169,6 +172,8 @@ export function buildHistory({ profiles, releases, evidence, archives = [], cove
   }
   return {
     schema: 'skills-refiner.discovery-history.v1', operations, versions, unassigned, archives, coverage,
-    bodies: [...uniqueBodies.values()], invocations: [...calls.values()], changes,
+    bodies: [...uniqueBodies.values()], invocations: [...calls.values()].map((call) => ({
+      ...call, adoption: adoption(call, versions, lookup),
+    })), changes,
   };
 }

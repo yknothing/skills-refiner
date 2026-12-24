@@ -99,6 +99,9 @@ bash skills/skills-panorama/bin/skill-panorama.sh --history-local --evidence-dir
 - `workspace-usage.json` 来自可选的 `skill-debug/bin/skill-usage.py --agents codex cursor claude opencode droid`。
   在目标工作目录运行。仅导入核对后的摘要，不附带原始会话。OpenCode、Claude、Factory Droid 的工具调用和
   Cursor、Codex 的文件读取分别计入调用、正文记录。部分读取不算完整加载。测试调用也会被统计。
+  Droid 回执若包含入口与正文摘要，按同一集合提交且已生效后的窗口，比对计划登记路径及本地不可变成员的正文。
+  后继计划开始即截断窗口。归档缺失、改写后摘要不同、跨窗口或路径不符均不匹配。多个版本共用正文会单独标注。
+  历史回放使用当前可核验的归档，不能仅据此认定包版本、自然采用或操作成功。
 - `*-changes.json` 来自同级控制器的 `collection changes ID --source DIR --json`，文件名使用小写字母、数字和连字符。
   报告核对提交过的操作与来源版本，保留采集时的本地候选状态，不代表当前部署或升级许可。
 - `invocations` 还接受显式选择的 `claude-skill-events.json` 元数据数组。只保留主会话的

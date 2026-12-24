@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runtimeDeploymentDigest } from '../../skill-hygiene/lib/runtime-profile.mjs';
 import { sha256 } from '../../skill-hygiene/lib/runtime-evidence.mjs';
+import { adoption, memberLookup } from '../lib/panorama-adoption.mjs';
+import { computeTreeDigest } from '../../skill-hygiene/lib/collection-tree.mjs';
 import { buildHistory } from '../lib/panorama-history.mjs';
 import { readHistoryInputs } from '../lib/panorama-history-input.mjs';
 import { renderHistoryHtml } from '../lib/panorama-history-html.mjs';
@@ -263,7 +265,21 @@ test('Droid requires an activation digest and only Codex accepts an exact leadin
     at: time(1), completed: time(2), digest: 'f'.repeat(64) };
   const doc = { schema: 'skills-refiner.workspace-usage.v1', cwd: '/work', coverage: { droid: 'observed' }, events: [row] };
   const run = () => replay('workspace-usage.json', doc);
-  assert.equal(run().invocations[0].host, 'droid');
+  const older = run().invocations[0];
+  assert.equal(older.host, 'droid');
+  row.activation = { path_sha256: 'a'.repeat(64), body_sha256: 'invalid' };
+  assert.throws(run, /invalid_activation/u);
+  row.activation.body_sha256 = 'b'.repeat(64);
+  const newer = run().invocations[0];
+  const merge = (...invocations) => buildHistory({ ...fixture(), invocations }).invocations;
+  for (const events of [[older, newer], [newer, older]]) {
+    const calls = merge(...events);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].activation, row.activation);
+  }
+  assert.throws(() => merge(newer, { ...newer, activation: { ...row.activation, body_sha256: 'e'.repeat(64) } }),
+    /contradictory_skill_events/u);
+  delete row.activation;
   row.digest = null;
   assert.throws(run, /invalid_usage_event/u);
   Object.assign(row, { digest: 'd'.repeat(64), kind: 'matched_read', completed: null });
@@ -273,6 +289,36 @@ test('Droid requires an activation digest and only Codex accepts an exact leadin
   const report = run();
   assert.equal(report.invocations.length, 0);
   assert.match(renderHistoryHtml(report), /首条读取与指定文件全文一致/u);
+});
+
+test('verify member bytes, projection, historical window and reuse across releases', (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'history-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const v = { ...fixture().releases.get('op'), createdAt: time(0), activatedAt: time(1),
+    committedAt: time(2), artifact: sha256('artifact') };
+  const dir = join(home, '.agents/skill-control/collections/set/artifacts', v.artifact.slice(7), 'repo/skills/tool');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: tool\n---\nFull instructions\n');
+  const member = { name: 'tool', source_path: 'skills/tool', tree_digest: computeTreeDigest(dir, assert.fail) };
+  const plan = { source: { members: [member] }, target: { exposure: { name: 'set', type: 'collection' } },
+    agent_roots: [{ agent: 'factory', root: join(home, '.factory/skills') }] };
+  const plans = new Map([['op', plan], ['new', plan]]);
+  const lookup = () => memberLookup(home, plans, readFileSync);
+  const activation = { path_sha256: sha256(join(home, '.factory/skills/set/tool/SKILL.md')).slice(7),
+    body_sha256: sha256('Full instructions').slice(7) };
+  const call = { host: 'droid', name: 'tool', usage: 'invoked', at: time(4), completed: time(5), activation };
+  const next = { ...v, operation: 'new', revision: 'next', createdAt: time(6), activatedAt: time(7), committedAt: time(8) };
+  const compare = (overrides = {}, versions = [v, next]) => adoption({ ...call, ...overrides }, versions, lookup());
+  assert.deepEqual(compare(), { status: 'body_match', collection: 'set', revision: 'rev', operation: 'op', shared: true });
+  assert.equal(compare({ at: time(2) }).status, 'outside_window');
+  assert.equal(compare({ completed: time(6) }).status, 'outside_window');
+  assert.equal(compare({ at: time(9), completed: time(10) }, [v, { ...next, state: 'RESTORED' }]).status, 'outside_window');
+  assert.equal(compare({ activation: { ...activation, path_sha256: 'a'.repeat(64) } }).status, 'other_path');
+  assert.equal(compare({ activation: { ...activation, body_sha256: 'b'.repeat(64) } }).status, 'different_body');
+  assert.equal(compare({ usage: 'failed' }).status, 'not_successful');
+  assert.equal(compare({ activation: null }).status, 'missing_identity');
+  writeFileSync(join(dir, 'other'), 'modified');
+  assert.equal(compare().status, 'artifact_unverified');
 });
 
 test('unbound change reports cannot impersonate active releases', () => {

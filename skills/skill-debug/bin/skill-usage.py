@@ -263,7 +263,12 @@ def droid_activation(text, name):
     if opening != f'filePath="{location}"' or any(c in location for c in ('\x22', '\r', '\n')):
         return False
     valid = location == "builtin:" + name or (location.startswith("/") and location.endswith("/SKILL.md"))
-    return valid and body.rstrip().endswith("</skill>") and bool(body.rstrip().removesuffix("</skill>").strip())
+    if not valid or not body.rstrip().endswith("</skill>"):
+        return False
+    instructions = body.rstrip().removesuffix("</skill>").strip()
+    if not instructions:
+        return False
+    return dict(path_sha256=digest(location), body_sha256=digest(instructions))
 
 
 def droid(home, cwd):
@@ -314,8 +319,9 @@ def droid(home, cwd):
                     name, text = row["name"], block.get("content")
                     if block.get("is_error") is True:
                         row.update(kind="failed", completed=obj["timestamp"])
-                    elif block.get("is_error", False) is False and droid_activation(text, name):
-                        row.update(kind="invoked", completed=obj["timestamp"], digest=digest(text.rstrip("\n")))
+                    elif block.get("is_error", False) is False and (proof := droid_activation(text, name)):
+                        row.update(kind="invoked", completed=obj["timestamp"], digest=digest(text.rstrip("\n")),
+                                   activation=proof)
         for _, row in calls.values():
             yield row
 
